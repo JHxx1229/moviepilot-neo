@@ -348,6 +348,10 @@ func TestUnraidAudit_WorkflowSchedulerAndEventLifecycle(t *testing.T) {
 	waitCtx2, cancel2 := context.WithTimeout(ctx, 2*time.Second)
 	_ = bus.WaitIdle(waitCtx2)
 	cancel2()
+	deadline := time.Now().Add(2 * time.Second)
+	for counter.Load() < beforeEvCalls+1 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
 	if counter.Load() != beforeEvCalls+1 {
 		t.Fatalf("重复 Bootstrap 下事件应只触发 1 次，实际 delta=%d", counter.Load()-beforeEvCalls)
 	}

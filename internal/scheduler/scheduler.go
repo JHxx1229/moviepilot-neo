@@ -89,13 +89,17 @@ type ProgressReporter func(percent float64, text string, data map[string]any)
 // JobFunc 定义单个定时任务的可执行函数签名。
 type JobFunc func(ctx context.Context, report ProgressReporter) error
 
+// DefaultJobTimeout 定时任务默认单次最大执行超时上限（防止卡死任务永久占住防重入锁）。
+const DefaultJobTimeout = 2 * time.Hour
+
 // JobConfig 定义注册到调度器的任务配置。
 type JobConfig struct {
 	ID       string
 	Name     string
 	Provider string
 	LogScope string
-	Trigger  Trigger // 允许 nil（表示仅手动触发）
+	Trigger  Trigger       // 允许 nil（表示仅手动触发）
+	Timeout  time.Duration // 单次执行超时上限（<=0 时采用 Scheduler 默认超时）
 	Fn       JobFunc
 }
 
@@ -139,12 +143,13 @@ type RunResult struct {
 
 // Options 配置调度器可选依赖。
 type Options struct {
-	Location       *time.Location
-	HistoryStore   HistoryStore
-	KeepPerJob     int
-	EventPublisher domain.EventPublisher
-	Clock          func() time.Time
-	Logger         func(scope string) *slog.Logger
+	Location          *time.Location
+	HistoryStore      HistoryStore
+	KeepPerJob        int
+	DefaultJobTimeout time.Duration
+	EventPublisher    domain.EventPublisher
+	Clock             func() time.Time
+	Logger            func(scope string) *slog.Logger
 }
 
 type jobEntry struct {
@@ -153,6 +158,7 @@ type jobEntry struct {
 	provider string
 	logScope string
 	trigger  Trigger
+	timeout  time.Duration
 	fn       JobFunc
 
 	running        atomic.Bool
@@ -165,12 +171,13 @@ type jobEntry struct {
 
 // Scheduler 是防重入、支持热重载与优雅停机的 L3 纯 Go 定时任务调度器。
 type Scheduler struct {
-	location   *time.Location
-	history    HistoryStore
-	keepPerJob int
-	events     domain.EventPublisher
-	clock      func() time.Time
-	loggerFn   func(scope string) *slog.Logger
+	location          *time.Location
+	history           HistoryStore
+	keepPerJob        int
+	defaultJobTimeout time.Duration
+	events            domain.EventPublisher
+	clock             func() time.Time
+	loggerFn          func(scope string) *slog.Logger
 
 	mu       sync.RWMutex
 	jobs     map[string]*jobEntry
@@ -198,22 +205,27 @@ func New(opts Options) *Scheduler {
 	if keep <= 0 {
 		keep = DefaultHistoryKeepPerJob
 	}
+	defaultTimeout := opts.DefaultJobTimeout
+	if defaultTimeout <= 0 {
+		defaultTimeout = DefaultJobTimeout
+	}
 	clk := opts.Clock
 	if clk == nil {
 		clk = time.Now
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Scheduler{
-		location:   loc,
-		history:    hist,
-		keepPerJob: keep,
-		events:     opts.EventPublisher,
-		clock:      clk,
-		loggerFn:   opts.Logger,
-		jobs:       make(map[string]*jobEntry),
-		wakeupCh:   make(chan struct{}, 1),
-		baseCtx:    ctx,
-		baseCancel: cancel,
+		location:          loc,
+		history:           hist,
+		keepPerJob:        keep,
+		defaultJobTimeout: defaultTimeout,
+		events:            opts.EventPublisher,
+		clock:             clk,
+		loggerFn:          opts.Logger,
+		jobs:              make(map[string]*jobEntry),
+		wakeupCh:          make(chan struct{}, 1),
+		baseCtx:           ctx,
+		baseCancel:        cancel,
 	}
 }
 
@@ -251,6 +263,7 @@ func (s *Scheduler) Register(cfg JobConfig) error {
 		existing.provider = provider
 		existing.logScope = cfg.LogScope
 		existing.trigger = cfg.Trigger
+		existing.timeout = cfg.Timeout
 		existing.fn = cfg.Fn
 		existing.nextRun = nextRun
 		existing.progress.Name = name
@@ -262,6 +275,7 @@ func (s *Scheduler) Register(cfg JobConfig) error {
 			provider: provider,
 			logScope: cfg.LogScope,
 			trigger:  cfg.Trigger,
+			timeout:  cfg.Timeout,
 			fn:       cfg.Fn,
 			nextRun:  nextRun,
 			progress: JobProgress{
@@ -445,6 +459,17 @@ func (s *Scheduler) TriggerAsync(jobID string) error {
 	return nil
 }
 
+func cloneJobProgress(src JobProgress) JobProgress {
+	cp := src
+	if src.Data != nil {
+		cp.Data = make(map[string]any, len(src.Data))
+		for k, v := range src.Data {
+			cp.Data[k] = v
+		}
+	}
+	return cp
+}
+
 // List 返回当前所有已注册任务的运行态与下次触发时间摘要（按运行中优先、其次下次触发时间排序）。
 func (s *Scheduler) List() []JobInfo {
 	s.mu.RLock()
@@ -466,7 +491,7 @@ func (s *Scheduler) List() []JobInfo {
 		if entry.trigger != nil {
 			trigStr = entry.trigger.String()
 		}
-		prog := entry.progress
+		prog := cloneJobProgress(entry.progress)
 		out = append(out, JobInfo{
 			ID:        entry.id,
 			Name:      entry.name,
@@ -507,13 +532,7 @@ func (s *Scheduler) GetProgress(jobID string) *JobProgress {
 	if entry == nil {
 		return nil
 	}
-	cp := entry.progress
-	if entry.progress.Data != nil {
-		cp.Data = make(map[string]any, len(entry.progress.Data))
-		for k, v := range entry.progress.Data {
-			cp.Data[k] = v
-		}
-	}
+	cp := cloneJobProgress(entry.progress)
 	return &cp
 }
 
@@ -642,6 +661,10 @@ func (s *Scheduler) executeEntry(ctx context.Context, entry *jobEntry, manual bo
 	name := entry.name
 	provider := entry.provider
 	logScope := entry.logScope
+	jobTimeout := entry.timeout
+	if jobTimeout <= 0 {
+		jobTimeout = s.defaultJobTimeout
+	}
 	if logScope == "" {
 		logScope = domain.ScopeSystem
 	}
@@ -681,10 +704,15 @@ func (s *Scheduler) executeEntry(ctx context.Context, entry *jobEntry, manual bo
 		s.mu.Unlock()
 	}
 
-	// 自动注入 trace_id 与结果收集器，贯通整轮定时任务下属的所有引擎日志
+	// 自动注入 trace_id、结果收集器与单次执行超时上限，防止卡死任务永久占住防重入位
 	collector := &jobOutcomeCollector{}
 	runCtx, _ := logging.EnsureTraceID(ctx)
 	runCtx = context.WithValue(runCtx, jobOutcomeCtxKey{}, collector)
+	if jobTimeout > 0 {
+		var cancelTimeout context.CancelFunc
+		runCtx, cancelTimeout = context.WithTimeout(runCtx, jobTimeout)
+		defer cancelTimeout()
+	}
 
 	var jobLog *slog.Logger
 	if s.loggerFn != nil {

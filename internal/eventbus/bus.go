@@ -13,23 +13,30 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 )
 
+const defaultMaxEventQueueSize = 4096
+
 type asyncSubscriber struct {
-	id      uint64
-	evType  domain.EventType // 空串表示订阅全部事件
-	mu      sync.Mutex
-	queue   []domain.Event
-	notify  chan struct{}
-	closed  bool
-	handler domain.EventHandler
-	cancel  context.CancelFunc
-	wg      sync.WaitGroup
+	id           uint64
+	evType       domain.EventType // 空串表示订阅全部事件
+	maxQueueSize int
+	mu           sync.Mutex
+	queue        []domain.Event
+	notify       chan struct{}
+	closed       bool
+	handler      domain.EventHandler
+	cancel       context.CancelFunc
+	wg           sync.WaitGroup
 }
 
-func (s *asyncSubscriber) enqueue(ev domain.Event) bool {
+func (s *asyncSubscriber) enqueue(ev domain.Event) (enqueued bool, dropped bool) {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		return false
+		return false, false
+	}
+	if s.maxQueueSize > 0 && len(s.queue) >= s.maxQueueSize {
+		s.mu.Unlock()
+		return false, true
 	}
 	s.queue = append(s.queue, ev)
 	s.mu.Unlock()
@@ -37,7 +44,7 @@ func (s *asyncSubscriber) enqueue(ev domain.Event) bool {
 	case s.notify <- struct{}{}:
 	default:
 	}
-	return true
+	return true, false
 }
 
 type chainSubscriber struct {
@@ -47,7 +54,7 @@ type chainSubscriber struct {
 }
 
 // Bus 实现 domain.EventBus 契约：
-// - Publish 异步非阻塞推送（动态无界队列，绝不阻塞发送方且不因突发积压丢弃关键业务事件）
+// - Publish 异步非阻塞推送（按单订阅者上限隔离防护，突发风暴超限时有序丢弃并计数，绝不 OOM 且不卡死发送方）
 // - DispatchChain 按 priority 从小到大同步串行执行拦截链，支持阻断或修改载荷
 // - WaitIdle 等待所有已发布及级联派生的异步事件处理完毕
 type Bus struct {
@@ -56,6 +63,7 @@ type Bus struct {
 	subs         map[uint64]*asyncSubscriber
 	chains       map[domain.EventType][]*chainSubscriber
 	bufferSize   int
+	maxQueueSize int
 	closed       atomic.Bool
 	droppedCount atomic.Int64
 	pending      atomic.Int64
@@ -63,16 +71,36 @@ type Bus struct {
 	idleNotifyCh chan struct{}
 }
 
-// New 创建事件总线；bufferSize 为每个异步订阅者的通道容量（默认 128）。
+// New 创建事件总线；bufferSize 为初始容量提示（默认 128），单订阅者队列上限默认 max(bufferSize, 4096)。
 func New(bufferSize int) *Bus {
 	if bufferSize < 8 {
 		bufferSize = 128
 	}
-	return &Bus{
-		subs:       make(map[uint64]*asyncSubscriber),
-		chains:     make(map[domain.EventType][]*chainSubscriber),
-		bufferSize: bufferSize,
+	maxQ := bufferSize
+	if maxQ < defaultMaxEventQueueSize {
+		maxQ = defaultMaxEventQueueSize
 	}
+	return &Bus{
+		subs:         make(map[uint64]*asyncSubscriber),
+		chains:       make(map[domain.EventType][]*chainSubscriber),
+		bufferSize:   bufferSize,
+		maxQueueSize: maxQ,
+	}
+}
+
+// SetMaxQueueSize 调整单订阅者队列最大堆积条数（用于低内存容器保护与单元测试），仅对正数生效。
+func (b *Bus) SetMaxQueueSize(limit int) {
+	if b == nil || limit <= 0 {
+		return
+	}
+	b.mu.Lock()
+	b.maxQueueSize = limit
+	for _, sub := range b.subs {
+		sub.mu.Lock()
+		sub.maxQueueSize = limit
+		sub.mu.Unlock()
+	}
+	b.mu.Unlock()
 }
 
 // Subscribe 订阅指定事件类型（异步消费），返回取消订阅函数。
@@ -89,14 +117,18 @@ func (b *Bus) addSubscriber(eventType domain.EventType, handler domain.EventHand
 	if handler == nil || b.closed.Load() {
 		return func() {}
 	}
+	b.mu.RLock()
+	maxQ := b.maxQueueSize
+	b.mu.RUnlock()
 	id := b.nextID.Add(1)
 	ctx, cancel := context.WithCancel(context.Background())
 	sub := &asyncSubscriber{
-		id:      id,
-		evType:  eventType,
-		notify:  make(chan struct{}, 1),
-		handler: handler,
-		cancel:  cancel,
+		id:           id,
+		evType:       eventType,
+		maxQueueSize: maxQ,
+		notify:       make(chan struct{}, 1),
+		handler:      handler,
+		cancel:       cancel,
 	}
 	sub.wg.Add(1)
 	go func() {
@@ -235,7 +267,11 @@ func (b *Bus) Publish(_ context.Context, eventType domain.EventType, payload any
 
 	for _, sub := range targets {
 		b.pending.Add(1)
-		if !sub.enqueue(ev) {
+		enqueued, dropped := sub.enqueue(ev)
+		if !enqueued {
+			if dropped {
+				b.droppedCount.Add(1)
+			}
 			b.markDone(1)
 		}
 	}

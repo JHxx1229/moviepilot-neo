@@ -827,24 +827,328 @@ func cloneSlice[T any](src []T) []T {
 	return out
 }
 
+func deepCloneAny(v any) any {
+	if v == nil {
+		return nil
+	}
+	switch x := v.(type) {
+	case string, bool, int, int8, int16, int32, int64,
+		uint, uint8, uint16, uint32, uint64, float32, float64:
+		return x
+	case map[string]any:
+		return deepCloneMap(x)
+	case []any:
+		if x == nil {
+			return nil
+		}
+		out := make([]any, len(x))
+		for i, item := range x {
+			out[i] = deepCloneAny(item)
+		}
+		return out
+	case map[string]string:
+		if x == nil {
+			return nil
+		}
+		out := make(map[string]string, len(x))
+		for k, val := range x {
+			out[k] = val
+		}
+		return out
+	case map[string]int:
+		if x == nil {
+			return nil
+		}
+		out := make(map[string]int, len(x))
+		for k, val := range x {
+			out[k] = val
+		}
+		return out
+	case []string:
+		if x == nil {
+			return nil
+		}
+		out := make([]string, len(x))
+		copy(out, x)
+		return out
+	case []int:
+		if x == nil {
+			return nil
+		}
+		out := make([]int, len(x))
+		copy(out, x)
+		return out
+	case json.RawMessage:
+		if x == nil {
+			return nil
+		}
+		out := make(json.RawMessage, len(x))
+		copy(out, x)
+		return out
+	case []byte:
+		if x == nil {
+			return nil
+		}
+		out := make([]byte, len(x))
+		copy(out, x)
+		return out
+	default:
+		// 未知复杂结构体兜底走 JSON 隔离
+		b, err := json.Marshal(v)
+		if err != nil {
+			return v
+		}
+		var out any
+		if err := json.Unmarshal(b, &out); err != nil {
+			return v
+		}
+		return out
+	}
+}
+
 func deepCloneMap(src map[string]any) map[string]any {
 	if src == nil {
 		return nil
 	}
-	b, err := json.Marshal(src)
-	if err != nil {
-		out := make(map[string]any, len(src))
-		for k, v := range src {
-			out[k] = v
-		}
-		return out
-	}
-	var out map[string]any
-	if err := json.Unmarshal(b, &out); err != nil {
-		out = make(map[string]any, len(src))
-		for k, v := range src {
-			out[k] = v
-		}
+	out := make(map[string]any, len(src))
+	for k, v := range src {
+		out[k] = deepCloneAny(v)
 	}
 	return out
+}
+
+func cloneIntPtr(p *int) *int {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func cloneStringSlice(src []string) []string {
+	if src == nil {
+		return nil
+	}
+	out := make([]string, len(src))
+	copy(out, src)
+	return out
+}
+
+func cloneIntSlice(src []int) []int {
+	if src == nil {
+		return nil
+	}
+	out := make([]int, len(src))
+	copy(out, src)
+	return out
+}
+
+func cloneMediaInfoValue(src domain.MediaInfo) domain.MediaInfo {
+	cp := src
+	cp.Season = cloneIntPtr(src.Season)
+	if src.Seasons != nil {
+		cp.Seasons = make(map[int][]int, len(src.Seasons))
+		for k, eps := range src.Seasons {
+			cp.Seasons[k] = cloneIntSlice(eps)
+		}
+	}
+	cp.Genres = cloneStringSlice(src.Genres)
+	cp.GenreIDs = cloneIntSlice(src.GenreIDs)
+	cp.OriginCountry = cloneStringSlice(src.OriginCountry)
+	if src.Extra != nil {
+		cp.Extra = deepCloneMap(src.Extra)
+	}
+	return cp
+}
+
+func cloneParsedMediaPtr(src *domain.ParsedMedia) *domain.ParsedMedia {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	cp.DirChain = cloneStringSlice(src.DirChain)
+	cp.BeginSeason = cloneIntPtr(src.BeginSeason)
+	cp.EndSeason = cloneIntPtr(src.EndSeason)
+	cp.BeginEpisode = cloneIntPtr(src.BeginEpisode)
+	cp.EndEpisode = cloneIntPtr(src.EndEpisode)
+	cp.FPS = cloneIntPtr(src.FPS)
+	cp.ExplicitTMDBID = cloneIntPtr(src.ExplicitTMDBID)
+	cp.ExplicitBangumiID = cloneIntPtr(src.ExplicitBangumiID)
+	cp.ExplicitAnilistID = cloneIntPtr(src.ExplicitAnilistID)
+	cp.EpisodeList = cloneIntSlice(src.EpisodeList)
+	cp.SubtitleTags = cloneStringSlice(src.SubtitleTags)
+	cp.AudioTags = cloneStringSlice(src.AudioTags)
+	cp.CustomWords = cloneStringSlice(src.CustomWords)
+	cp.ApplyWords = cloneStringSlice(src.ApplyWords)
+	cp.NegatedFeatures = cloneStringSlice(src.NegatedFeatures)
+	if src.Tokens != nil {
+		cp.Tokens = make([]domain.DialectToken, len(src.Tokens))
+		copy(cp.Tokens, src.Tokens)
+	}
+	if src.SpanMaps != nil {
+		cp.SpanMaps = make([]domain.RuneSpanMap, len(src.SpanMaps))
+		copy(cp.SpanMaps, src.SpanMaps)
+	}
+	if src.AmbiguityFlags != nil {
+		cp.AmbiguityFlags = make([]domain.AmbiguityFlag, len(src.AmbiguityFlags))
+		copy(cp.AmbiguityFlags, src.AmbiguityFlags)
+	}
+	return &cp
+}
+
+func cloneTorrentInfoPtr(src *domain.TorrentInfo) *domain.TorrentInfo {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	cp.Labels = cloneStringSlice(src.Labels)
+	return &cp
+}
+
+func cloneFilterDecisionPtr(src *domain.FilterDecision) *domain.FilterDecision {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	if src.Traces != nil {
+		cp.Traces = make([]domain.FilterTraceItem, len(src.Traces))
+		copy(cp.Traces, src.Traces)
+	}
+	return &cp
+}
+
+func cloneNodeExecutionMeta(src *NodeExecutionMeta) *NodeExecutionMeta {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	if src.Extra != nil {
+		cp.Extra = make(map[string]json.RawMessage, len(src.Extra))
+		for k, raw := range src.Extra {
+			if raw != nil {
+				dup := make(json.RawMessage, len(raw))
+				copy(dup, raw)
+				cp.Extra[k] = dup
+			}
+		}
+	}
+	return &cp
+}
+
+// shallowSnapshotActionContext 在持锁临界区内 O(顶层槽位) 捕获轻量结构快照，避免持锁期间执行整树深拷贝或 JSON 序列化。
+func shallowSnapshotActionContext(src *ActionContext) *ActionContext {
+	if src == nil {
+		return NewActionContext()
+	}
+	snap := &ActionContext{
+		Content:  src.Content,
+		Progress: src.Progress,
+	}
+	if len(src.Torrents) > 0 {
+		snap.Torrents = make([]TorrentContext, len(src.Torrents))
+		copy(snap.Torrents, src.Torrents)
+	}
+	if len(src.Medias) > 0 {
+		snap.Medias = make([]domain.MediaInfo, len(src.Medias))
+		copy(snap.Medias, src.Medias)
+	}
+	if len(src.FileItems) > 0 {
+		snap.FileItems = make([]FileItem, len(src.FileItems))
+		copy(snap.FileItems, src.FileItems)
+	}
+	if len(src.Downloads) > 0 {
+		snap.Downloads = make([]DownloadTask, len(src.Downloads))
+		copy(snap.Downloads, src.Downloads)
+	}
+	if len(src.Sites) > 0 {
+		snap.Sites = make([]SiteItem, len(src.Sites))
+		copy(snap.Sites, src.Sites)
+	}
+	if len(src.Subscribes) > 0 {
+		snap.Subscribes = make([]SubscribeItem, len(src.Subscribes))
+		copy(snap.Subscribes, src.Subscribes)
+	}
+	if len(src.ExecuteHistory) > 0 {
+		snap.ExecuteHistory = make([]ActionExecution, len(src.ExecuteHistory))
+		copy(snap.ExecuteHistory, src.ExecuteHistory)
+	}
+	if src.WorkflowContext != nil {
+		snap.WorkflowContext = make(map[string]any, len(src.WorkflowContext))
+		for k, v := range src.WorkflowContext {
+			snap.WorkflowContext[k] = v
+		}
+	}
+	if src.NodeOutputs != nil {
+		snap.NodeOutputs = make(map[string]map[string]any, len(src.NodeOutputs))
+		for k, v := range src.NodeOutputs {
+			snap.NodeOutputs[k] = v
+		}
+	}
+	if src.RuntimeState != nil {
+		snap.RuntimeState = make(map[string]any, len(src.RuntimeState))
+		for k, v := range src.RuntimeState {
+			snap.RuntimeState[k] = v
+		}
+	}
+	if src.Artifacts != nil {
+		snap.Artifacts = make(map[string]any, len(src.Artifacts))
+		for k, v := range src.Artifacts {
+			snap.Artifacts[k] = v
+		}
+	}
+	if src.Extra != nil {
+		snap.Extra = make(map[string]json.RawMessage, len(src.Extra))
+		for k, v := range src.Extra {
+			snap.Extra[k] = v
+		}
+	}
+	return snap
+}
+
+// finishDeepCloneActionContext 在释放调度锁之后完成嵌套字典/切片/指针的结构化深拷贝，彻底消除持锁 JSON 往返与 GC 停顿。
+func finishDeepCloneActionContext(snap *ActionContext) *ActionContext {
+	if snap == nil {
+		return NewActionContext()
+	}
+	for i := range snap.Torrents {
+		tc := &snap.Torrents[i]
+		tc.MetaInfo = cloneParsedMediaPtr(tc.MetaInfo)
+		if tc.MediaInfo != nil {
+			m := cloneMediaInfoValue(*tc.MediaInfo)
+			tc.MediaInfo = &m
+		}
+		tc.TorrentInfo = cloneTorrentInfoPtr(tc.TorrentInfo)
+		tc.FilterDecision = cloneFilterDecisionPtr(tc.FilterDecision)
+	}
+	for i := range snap.Medias {
+		snap.Medias[i] = cloneMediaInfoValue(snap.Medias[i])
+	}
+	for i := range snap.Subscribes {
+		snap.Subscribes[i].Season = cloneIntPtr(snap.Subscribes[i].Season)
+	}
+	if snap.WorkflowContext != nil {
+		snap.WorkflowContext = deepCloneMap(snap.WorkflowContext)
+	}
+	if snap.NodeOutputs != nil {
+		for k, v := range snap.NodeOutputs {
+			snap.NodeOutputs[k] = deepCloneMap(v)
+		}
+	}
+	if snap.RuntimeState != nil {
+		snap.RuntimeState = deepCloneMap(snap.RuntimeState)
+	}
+	if snap.Artifacts != nil {
+		snap.Artifacts = deepCloneMap(snap.Artifacts)
+	}
+	if snap.Extra != nil {
+		for k, raw := range snap.Extra {
+			if raw != nil {
+				dup := make(json.RawMessage, len(raw))
+				copy(dup, raw)
+				snap.Extra[k] = dup
+			}
+		}
+	}
+	snap.EnsurePartitions()
+	return snap
 }

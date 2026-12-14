@@ -199,10 +199,10 @@ func (c *Client) GetItemStrict(ctx context.Context, cloudPath string) (*FileItem
 	}
 	norm := normalizeCloudPath(cloudPath, false)
 	sfKey := "getitem:" + norm
-	v, err, _ := c.readSF.Do(sfKey, func() (any, error) {
+	v, err := doSingleflightDetached(ctx, &c.readSF, sfKey, 30*time.Second, func(sfCtx context.Context) (any, error) {
 		form := url.Values{}
 		form.Set("path", norm)
-		raw, err := c.doOpenAPIRequest(ctx, domain.QoSP1Transfer, BucketAPI, http.MethodPost, "/open/folder/get_info", nil, form, "", getInfoAcceptedCodes)
+		raw, err := c.doOpenAPIRequest(sfCtx, domain.QoSP1Transfer, BucketAPI, http.MethodPost, "/open/folder/get_info", nil, form, "", getInfoAcceptedCodes)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrStorageQuery, err)
 		}
@@ -219,7 +219,11 @@ func (c *Client) GetItemStrict(ctx context.Context, cloudPath string) (*FileItem
 		if info.FileID.String() == "" {
 			return (*FileItem)(nil), nil
 		}
-		return info.toFileItem(c.cfg.StorageSlug, norm, 0), nil
+		item := info.toFileItem(c.cfg.StorageSlug, norm, 0)
+		if item != nil && item.IsDir {
+			c.putCachedFolder(item)
+		}
+		return item, nil
 	})
 	if err != nil {
 		return nil, err
@@ -356,8 +360,8 @@ func (c *Client) ListDirLimited(ctx context.Context, priority domain.QoSPriority
 	}
 	normDir := normalizeCloudPath(dirPath, true)
 	sfKey := fmt.Sprintf("listdir:%s:%d", cid, maxItems)
-	v, err, _ := c.readSF.Do(sfKey, func() (any, error) {
-		return c.listDirLimitedUncached(ctx, priority, cid, normDir, maxItems)
+	v, err := doSingleflightDetached(ctx, &c.readSF, sfKey, 60*time.Second, func(sfCtx context.Context) (any, error) {
+		return c.listDirLimitedUncached(sfCtx, priority, cid, normDir, maxItems)
 	})
 	if err != nil {
 		return nil, err
@@ -487,7 +491,7 @@ func (c *Client) CreateFolder(ctx context.Context, parentCID, parentPath, name s
 	if err := unmarshalObjectOrEmpty(parsed.Data, &data); err != nil {
 		return nil, err
 	}
-	return &FileItem{
+	item := &FileItem{
 		Storage:    c.cfg.StorageSlug,
 		FileID:     data.FileID.String(),
 		ParentCID:  parentCID,
@@ -495,10 +499,12 @@ func (c *Client) CreateFolder(ctx context.Context, parentCID, parentPath, name s
 		Path:       newPath,
 		IsDir:      true,
 		ModifyTime: time.Now().Unix(),
-	}, nil
+	}
+	c.putCachedFolder(item)
+	return item, nil
 }
 
-// EnsureFolder 确保多级云端目录存在（不存在逐级创建）。
+// EnsureFolder 确保多级云端目录存在（优先命中本地 TTL 目录缓存并从最深已知祖先向下创建，避免从根目录逐层 ListDir 翻页）。
 func (c *Client) EnsureFolder(ctx context.Context, cloudDir string) (*FileItem, error) {
 	if err := domain.AssertNotHTTPURL(cloudDir); err != nil {
 		return nil, err
@@ -507,34 +513,77 @@ func (c *Client) EnsureFolder(ctx context.Context, cloudDir string) (*FileItem, 
 	if norm == "/" {
 		return &FileItem{Storage: c.cfg.StorageSlug, FileID: "0", Path: "/", Name: "/", IsDir: true}, nil
 	}
-	if existing, err := c.GetItem(ctx, norm); err == nil && existing != nil {
+	if cached, ok := c.getCachedFolder(norm); ok {
+		return cached, nil
+	}
+	if existing, err := c.GetItem(ctx, norm); err == nil && existing != nil && existing.IsDir {
+		c.putCachedFolder(existing)
 		return existing, nil
 	}
+
+	rawSegs := strings.Split(strings.Trim(norm, "/"), "/")
+	segs := make([]string, 0, len(rawSegs))
+	for _, s := range rawSegs {
+		if s != "" {
+			segs = append(segs, s)
+		}
+	}
 	cur := &FileItem{Storage: c.cfg.StorageSlug, FileID: "0", Path: "/", IsDir: true}
-	for _, seg := range strings.Split(strings.Trim(norm, "/"), "/") {
-		if seg == "" {
-			continue
+	startIdx := 0
+
+	// 1. 优先从最深父目录向上命中内存 TTL 目录缓存（0 次 OpenAPI 请求）
+	for i := len(segs) - 1; i >= 1; i-- {
+		prefix := "/" + strings.Join(segs[:i], "/")
+		if cached, ok := c.getCachedFolder(prefix); ok {
+			cur = cached
+			startIdx = i
+			break
 		}
-		children, err := c.ListDir(ctx, domain.QoSP1Transfer, cur.FileID, cur.Path)
-		if err != nil {
-			return nil, err
-		}
-		var found *FileItem
-		for i := range children {
-			if children[i].IsDir && children[i].Name == seg {
-				found = &children[i]
+	}
+	// 2. 若本地缓存均未命中，再向上用轻量 GetItem 定位最深已存在祖先（免逐层全量 ListDir 翻页）
+	if startIdx == 0 {
+		for i := len(segs) - 1; i >= 1; i-- {
+			prefix := "/" + strings.Join(segs[:i], "/")
+			if found, err := c.GetItem(ctx, prefix); err == nil && found != nil && found.IsDir {
+				c.putCachedFolder(found)
+				cur = found
+				startIdx = i
 				break
 			}
 		}
-		if found != nil {
-			cur = found
+	}
+
+	for i := startIdx; i < len(segs); i++ {
+		seg := segs[i]
+		nextPath := normalizeCloudPath(path.Join(cur.Path, seg), true)
+		if cached, ok := c.getCachedFolder(nextPath); ok {
+			cur = cached
 			continue
 		}
 		created, err := c.CreateFolder(ctx, cur.FileID, cur.Path, seg)
-		if err != nil {
+		if err == nil && created != nil {
+			c.putCachedFolder(created)
+			cur = created
+			continue
+		}
+		// 兼容未返回 20004 的异常场景：兜底通过 ListDir 查回同名子目录
+		children, lerr := c.ListDir(ctx, domain.QoSP1Transfer, cur.FileID, cur.Path)
+		if lerr != nil {
 			return nil, err
 		}
-		cur = created
+		var found *FileItem
+		for j := range children {
+			if children[j].IsDir && children[j].Name == seg {
+				cp := children[j]
+				found = &cp
+				break
+			}
+		}
+		if found == nil {
+			return nil, err
+		}
+		c.putCachedFolder(found)
+		cur = found
 	}
 	return cur, nil
 }
@@ -557,6 +606,7 @@ func (c *Client) Rename(ctx context.Context, fileID, newName string) error {
 	if err := json.Unmarshal(raw, &parsed); err != nil || !bool(parsed.State) {
 		return errors.New("cloud115 重命名未确认成功")
 	}
+	c.invalidateFolderCacheByFileIDs(fileID)
 	return nil
 }
 
@@ -578,6 +628,7 @@ func (c *Client) Move(ctx context.Context, fileIDs []string, destCID string) err
 	if err := json.Unmarshal(raw, &parsed); err != nil || !bool(parsed.State) {
 		return errors.New("cloud115 移动未确认成功")
 	}
+	c.invalidateFolderCacheByFileIDs(fileIDs...)
 	return nil
 }
 
@@ -655,6 +706,10 @@ func (c *Client) Delete(ctx context.Context, item FileItem) error {
 	if err := json.Unmarshal(raw, &parsed); err != nil || !bool(parsed.State) {
 		return errors.New("cloud115 删除未确认成功")
 	}
+	if item.Path != "" {
+		c.invalidateFolderCache(item.Path)
+	}
+	c.invalidateFolderCacheByFileIDs(fid)
 	return nil
 }
 

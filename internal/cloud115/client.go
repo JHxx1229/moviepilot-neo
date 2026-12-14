@@ -105,13 +105,171 @@ type Client struct {
 	uploadCache     UploadCacheStore
 	pendingInitMu   sync.Mutex
 	pendingInits    map[string]pendingInitSession
+	folderMu        sync.RWMutex
+	folderCache     map[string]cachedFolderItem
 	treeStore       CloudTreeStore
 	offlineStore    OfflineTaskStore
+}
+
+const (
+	defaultFolderCacheTTL = 5 * time.Minute
+	maxFolderCacheEntries = 4096
+)
+
+type cachedFolderItem struct {
+	item      FileItem
+	expiresAt time.Time
 }
 
 type pendingInitSession struct {
 	data      uploadInitData
 	createdAt time.Time
+}
+
+// doSingleflightDetached 将 singleflight.Do 的执行上下文与首个调用方 ctx 解耦，
+// 防止首个调用方取消请求时连带毒化同 key 的并发等待者；调用方自身仍通过 select 立即响应 ctx.Done()。
+func doSingleflightDetached(
+	ctx context.Context,
+	sf *singleflight.Group,
+	key string,
+	timeout time.Duration,
+	fn func(sfCtx context.Context) (any, error),
+) (any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	ch := sf.DoChan(key, func() (any, error) {
+		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+		defer cancel()
+		return fn(sfCtx)
+	})
+	select {
+	case res := <-ch:
+		return res.Val, res.Err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (c *Client) getCachedFolder(dirPath string) (*FileItem, bool) {
+	if c == nil || strings.TrimSpace(dirPath) == "" {
+		return nil, false
+	}
+	key := normalizeCloudPath(dirPath, false)
+	if key == "" || key == "/" {
+		return nil, false
+	}
+	now := time.Now()
+	c.folderMu.RLock()
+	entry, ok := c.folderCache[key]
+	c.folderMu.RUnlock()
+	if !ok || now.After(entry.expiresAt) {
+		return nil, false
+	}
+	cp := entry.item
+	return &cp, true
+}
+
+func (c *Client) putCachedFolder(item *FileItem) {
+	if c == nil || item == nil || !item.IsDir || strings.TrimSpace(item.FileID) == "" {
+		return
+	}
+	key := normalizeCloudPath(item.Path, false)
+	if key == "" || key == "/" {
+		return
+	}
+	now := time.Now()
+	c.folderMu.Lock()
+	if c.folderCache == nil {
+		c.folderCache = make(map[string]cachedFolderItem, 128)
+	}
+	if len(c.folderCache) >= maxFolderCacheEntries {
+		for k, v := range c.folderCache {
+			if now.After(v.expiresAt) {
+				delete(c.folderCache, k)
+			}
+		}
+		if len(c.folderCache) >= maxFolderCacheEntries {
+			// 容量仍满时批量清理一半，避免每次写入全表扫描
+			removed := 0
+			for k := range c.folderCache {
+				delete(c.folderCache, k)
+				removed++
+				if removed >= maxFolderCacheEntries/2 {
+					break
+				}
+			}
+		}
+	}
+	c.folderCache[key] = cachedFolderItem{
+		item:      *item,
+		expiresAt: now.Add(defaultFolderCacheTTL),
+	}
+	c.folderMu.Unlock()
+}
+
+func (c *Client) invalidateFolderCache(cloudPath string) {
+	if c == nil {
+		return
+	}
+	c.folderMu.Lock()
+	defer c.folderMu.Unlock()
+	if len(c.folderCache) == 0 {
+		return
+	}
+	if strings.TrimSpace(cloudPath) == "" {
+		clear(c.folderCache)
+		return
+	}
+	key := normalizeCloudPath(cloudPath, false)
+	if key == "/" {
+		clear(c.folderCache)
+		return
+	}
+	prefix := key + "/"
+	for k := range c.folderCache {
+		if k == key || strings.HasPrefix(k, prefix) {
+			delete(c.folderCache, k)
+		}
+	}
+}
+
+func (c *Client) invalidateFolderCacheByFileIDs(fileIDs ...string) {
+	if c == nil || len(fileIDs) == 0 {
+		return
+	}
+	idSet := make(map[string]struct{}, len(fileIDs))
+	for _, id := range fileIDs {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			idSet[trimmed] = struct{}{}
+		}
+	}
+	if len(idSet) == 0 {
+		return
+	}
+	c.folderMu.Lock()
+	defer c.folderMu.Unlock()
+	if len(c.folderCache) == 0 {
+		return
+	}
+	var affectedPrefixes []string
+	for k, v := range c.folderCache {
+		if _, hit := idSet[v.item.FileID]; hit {
+			affectedPrefixes = append(affectedPrefixes, k)
+		}
+	}
+	for _, p := range affectedPrefixes {
+		delete(c.folderCache, p)
+		sub := p + "/"
+		for k := range c.folderCache {
+			if strings.HasPrefix(k, sub) {
+				delete(c.folderCache, k)
+			}
+		}
+	}
 }
 
 // NewClient 初始化 115 双通道客户端。
@@ -159,6 +317,7 @@ func NewClient(cfg Config) *Client {
 		pkceQRs:      make(map[string]*PKCEAuthSession),
 		cookieQRs:    make(map[string]*CookieQRSession),
 		linkCache:    make(map[string]cachedDirectLink),
+		folderCache:  make(map[string]cachedFolderItem, 128),
 		uploadCache:  cfg.UploadCache,
 		treeStore:    cfg.TreeStore,
 		offlineStore: cfg.OfflineStore,
@@ -915,8 +1074,8 @@ func (c *Client) ensureOpenAPIToken(ctx context.Context, forceRefresh bool) (str
 		return "", ErrNotAuthenticated
 	}
 
-	// 使用 singleflight 折叠高并发刷新请求，避免同秒多次请求触发 40140117「刷新过于频繁」
-	val, err, _ := c.refreshSF.Do("refresh:"+refreshToken, func() (any, error) {
+	// 使用 singleflight 折叠高并发刷新请求（上下文与首请求解耦，防首请求取消毒化并发等待者）
+	val, err := doSingleflightDetached(ctx, &c.refreshSF, "refresh:"+refreshToken, 30*time.Second, func(sfCtx context.Context) (any, error) {
 		c.credMu.Lock()
 		curCred := c.openAPI
 		curNow := time.Now()
@@ -938,7 +1097,7 @@ func (c *Client) ensureOpenAPIToken(ctx context.Context, forceRefresh bool) (str
 
 		form := url.Values{}
 		form.Set("refresh_token", refreshToken)
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(c.cfg.PassportBaseURL, "/")+"/open/refreshToken", strings.NewReader(form.Encode()))
+		req, err := http.NewRequestWithContext(sfCtx, http.MethodPost, strings.TrimRight(c.cfg.PassportBaseURL, "/")+"/open/refreshToken", strings.NewReader(form.Encode()))
 		if err != nil {
 			return "", err
 		}
@@ -1375,13 +1534,13 @@ func (c *Client) ResolveDirectLink(ctx context.Context, req domain.CloudLinkRequ
 		return nil, ErrCloudGuardFrozen
 	}
 
-	v, err, _ := c.linkSF.Do(cacheKey, func() (any, error) {
+	v, err := doSingleflightDetached(ctx, &c.linkSF, cacheKey, 30*time.Second, func(sfCtx context.Context) (any, error) {
 		if !req.ForceRefresh {
 			if hit, ok := c.getCachedLink(cacheKey, time.Now(), false); ok {
 				return hit, nil
 			}
 		}
-		return c.resolveDirectLinkUncached(ctx, req, cacheKey)
+		return c.resolveDirectLinkUncached(sfCtx, req, cacheKey)
 	})
 	if err != nil {
 		// 远端失败时若有未彻底过期的旧缓存则保底返回（仅 P0）

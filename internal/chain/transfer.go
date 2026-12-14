@@ -929,6 +929,43 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 					}
 				}
 			}
+			if task.AsyncUpload {
+				bgCtx, bgCancel := context.WithCancel(context.WithoutCancel(ctx))
+				if c.bgCtx != nil {
+					go func() {
+						select {
+						case <-c.bgCtx.Done():
+							bgCancel()
+						case <-bgCtx.Done():
+						}
+					}()
+				}
+				c.registerControl(trackKey, &activeTaskControl{cancel: bgCancel})
+				c.updateActive(trackKey, func(at *ActiveTransferTask) {
+					at.Mode = string(TransferModeLocalUpload115)
+					at.State = "queued"
+					at.StageLabel = "已入队，等待后台整理 BDMV 原盘至 115"
+					at.CanCancel = true
+				})
+				c.mu.Lock()
+				if c.asyncPaths == nil {
+					c.asyncPaths = make(map[string]string)
+				}
+				c.asyncPaths[trackKey] = task.SrcPath
+				c.mu.Unlock()
+
+				handedOff = true
+				go c.runAsyncCloud115BlurayDir(bgCtx, bgCancel, trackKey, task, rel, proj, storageSlug, transferSource, cloudPath, startedAt)
+
+				outcome.Status = true
+				outcome.Queued = true
+				outcome.QueueKey = trackKey
+				outcome.QueueState = "queued"
+				outcome.DestPath = cloudPath
+				outcome.CloudPath = cloudPath
+				outcome.ActualMode = TransferModeLocalUpload115
+				return outcome, nil
+			}
 			return c.executeCloud115BlurayDir(ctx, task, rel, proj, storageSlug, transferSource, cloudPath, trackKey, outcome, startedAt)
 		}
 
@@ -2111,6 +2148,48 @@ func (c *TransferChain) runAsyncCloud115Upload(
 		lastErr = errors.New("115 上传失败")
 	}
 	finalOutcome, finalErr = c.failTask(bgCtx, task, outcome, lastErr, startedAt)
+}
+
+func (c *TransferChain) runAsyncCloud115BlurayDir(
+	bgCtx context.Context,
+	bgCancel context.CancelFunc,
+	trackKey string,
+	task TransferTask,
+	rel domain.MediaRelPath,
+	proj domain.PathProjector,
+	storageSlug, transferSource, cloudPath string,
+	startedAt time.Time,
+) {
+	outcome := &TransferOutcome{MediaRelPath: rel}
+	var finalOutcome *TransferOutcome
+	var finalErr error
+	defer func() {
+		bgCancel()
+		c.trackEnd(trackKey)
+		if task.OnAsyncComplete != nil {
+			cbCtx, cbCancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cbCancel()
+			task.OnAsyncComplete(cbCtx, finalOutcome, finalErr)
+		}
+	}()
+
+	releaseSlot, serr := c.acquireUploadSlot(bgCtx)
+	if serr != nil {
+		finalOutcome, finalErr = c.failTask(bgCtx, task, outcome, serr, startedAt)
+		return
+	}
+	defer releaseSlot()
+
+	if c.deps.PathMutex != nil {
+		pathUnlock, lerr := c.deps.PathMutex.Acquire(bgCtx, rel)
+		if lerr != nil {
+			finalOutcome, finalErr = c.failTask(bgCtx, task, outcome, lerr, startedAt)
+			return
+		}
+		defer pathUnlock()
+	}
+
+	finalOutcome, finalErr = c.executeCloud115BlurayDir(bgCtx, task, rel, proj, storageSlug, transferSource, cloudPath, trackKey, outcome, startedAt)
 }
 
 func (c *TransferChain) executeCloud115BlurayDir(

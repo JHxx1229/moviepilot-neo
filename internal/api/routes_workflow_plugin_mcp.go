@@ -510,9 +510,12 @@ type workflowEventHub struct {
 	entries map[int64]workflowEventEntry
 }
 
+const defaultEventWorkflowTimeout = 30 * time.Minute
+
 var (
-	wfEventHubsMu sync.Mutex
-	wfEventHubs   = make(map[*eventbus.Bus]*workflowEventHub)
+	wfEventHubsMu    sync.Mutex
+	wfEventHubs      = make(map[*eventbus.Bus]*workflowEventHub)
+	workflowEventSem = make(chan struct{}, 8)
 )
 
 func getOrCreateWorkflowEventHub(bus *eventbus.Bus, create bool) *workflowEventHub {
@@ -632,7 +635,18 @@ func syncWorkflowEventSubscription(database *db.DB, engine *workflow.Engine, bus
 		if len(cur.EventConditions) > 0 && !workflow.MatchEventConditions(cur.EventConditions, evMap) {
 			return
 		}
-		_, _ = ExecuteAndPersistWorkflow(evCtx, database, engine, cur, true, targetEv, evMap)
+		// 异步有界派发事件型工作流，避免慢工作流阻塞 EventBus 订阅协程与 Bus.WaitIdle
+		select {
+		case workflowEventSem <- struct{}{}:
+		default:
+			return
+		}
+		go func(wfSnapshot *db.WorkflowRow, payload map[string]any) {
+			defer func() { <-workflowEventSem }()
+			runCtx, cancel := context.WithTimeout(context.WithoutCancel(evCtx), defaultEventWorkflowTimeout)
+			defer cancel()
+			_, _ = ExecuteAndPersistWorkflow(runCtx, database, engine, wfSnapshot, true, targetEv, payload)
+		}(cur, evMap)
 	})
 
 	hub.mu.Lock()
