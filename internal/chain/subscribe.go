@@ -471,6 +471,9 @@ type SubscribeChain struct {
 
 	aliasMu    sync.RWMutex
 	aliasCache map[string]cachedMediaAliases
+
+	searchMu       sync.Mutex
+	inFlightSearch map[int64]chan struct{}
 }
 
 // NewSubscribeChain 创建订阅闭环编排链。
@@ -485,12 +488,51 @@ func NewSubscribeChain(deps SubscribeChainDeps) *SubscribeChain {
 		deps.NowFunc = time.Now
 	}
 	return &SubscribeChain{
-		deps:       deps,
-		leases:     make(map[EpisodeLeaseKey]*InFlightEpisodeLease),
-		rssSeenMap: make(map[rssSeenKey]time.Time),
-		rssSubSig:  make(map[int64]string),
-		rawURLs:    make(map[string]rawCandidateURL),
-		aliasCache: make(map[string]cachedMediaAliases),
+		deps:           deps,
+		leases:         make(map[EpisodeLeaseKey]*InFlightEpisodeLease),
+		rssSeenMap:     make(map[rssSeenKey]time.Time),
+		rssSubSig:      make(map[int64]string),
+		rawURLs:        make(map[string]rawCandidateURL),
+		aliasCache:     make(map[string]cachedMediaAliases),
+		inFlightSearch: make(map[int64]chan struct{}),
+	}
+}
+
+// acquireSearchSlot 轻量级同订阅搜索防重协调器（替代跨网络 IO 长持 SubLock）：
+// 定时/新增重复触发遇到同订阅搜索在途直接跳过；人工/即时/RSS 触发短暂等待前次搜索完成再接管。
+func (c *SubscribeChain) acquireSearchSlot(ctx context.Context, subID int64, trigger string) (func(), bool, error) {
+	for {
+		c.searchMu.Lock()
+		if c.inFlightSearch == nil {
+			c.inFlightSearch = make(map[int64]chan struct{})
+		}
+		waitCh, busy := c.inFlightSearch[subID]
+		if !busy {
+			done := make(chan struct{})
+			c.inFlightSearch[subID] = done
+			c.searchMu.Unlock()
+			var once sync.Once
+			return func() {
+				once.Do(func() {
+					c.searchMu.Lock()
+					if c.inFlightSearch[subID] == done {
+						delete(c.inFlightSearch, subID)
+					}
+					c.searchMu.Unlock()
+					close(done)
+				})
+			}, false, nil
+		}
+		c.searchMu.Unlock()
+
+		if trigger == "schedule" || trigger == "new_sub" {
+			return nil, true, nil
+		}
+		select {
+		case <-waitCh:
+		case <-ctx.Done():
+			return nil, false, ctx.Err()
+		}
 	}
 }
 
@@ -1402,21 +1444,35 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 
 	startAt := time.Now()
 
-	// 严格遵循「全局字典锁 -> 单订阅锁」并在写前 Rebase 最新行
-	unlock, err := c.deps.SubLock.Acquire(ctx, subID)
+	// 用轻量级 inFlightSearch 防同订阅并发搜索，避免跨 10-60s+ 网络 IO 长持 SubLock 卡死 PUT /subscribe 与 EventBus 入库回调
+	releaseSearch, skippedInFlight, serr := c.acquireSearchSlot(ctx, subID, trigger)
+	if serr != nil {
+		return nil, serr
+	}
+	if skippedInFlight {
+		return &DecisionRoundSummary{
+			Trigger:    trigger,
+			Timestamp:  c.deps.NowFunc().UTC(),
+			SkipReason: "订阅已有正在进行的搜索任务，跳过重复触发",
+		}, nil
+	}
+	defer releaseSearch()
+
+	// 短持 SubLock 读取初始订阅快照后立即释放锁
+	unlockInit, err := c.deps.SubLock.Acquire(ctx, subID)
 	if err != nil {
 		return nil, err
 	}
-	defer unlock()
-
 	sub, err := c.deps.Repo.GetSubscribe(ctx, subID)
+	unlockInit()
 	if err != nil || sub == nil {
 		return nil, fmt.Errorf("加载订阅 %d 失败: %w", subID, err)
 	}
 
-	// 保存初始用户配置快照，用于写前 Rebase 时防止陈旧快照覆写并发 PUT 更新
+	// 保存初始用户配置快照，用于写前 Rebase 时防止陈旧快照覆写并发 PUT / 入库回消更新
 	initSnap := cloneSubscribeUserSnapshot(sub)
 	initialState := sub.State
+	initSitesEmpty := len(sub.Sites) == 0
 
 	// 幂等保护：避免异步 immediate 首搜与 5 分钟定时 new_sub 并发重复搜索；尊重用户暂停态
 	if trigger == "new_sub" && sub.State != SubscribeStateNew {
@@ -1457,47 +1513,74 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 		Timestamp: now,
 	}
 
-	// 0. 媒体库实时查重与缺集对齐（严格遵守 SkipLibraryCheck 开关，彻底杜绝库里已有电影/集数被重复下载）
+	// 0. 媒体库实时查重与缺集对齐（网络查询在无锁态执行，仅在落盘/归档时短持 SubLock）
 	if !sub.SkipLibraryCheck && c.deps.LibraryChecker != nil {
-		changed, alreadyComplete := c.applyLibraryPresenceToSub(ctx, sub)
-		if alreadyComplete {
-			allCollected, wantHold, wantKeepBest, topTierReached := c.evaluateCollectionCompletion(ctx, sub)
-			if allCollected && !wantHold && (!wantKeepBest || topTierReached) {
-				_ = c.deps.Repo.ArchiveSubscribe(ctx, sub)
-				if c.deps.Events != nil {
-					c.deps.Events.Publish(ctx, domain.EventSubscribeComplete, sub)
+		if presence, ok := c.fetchLibraryPresenceUnlocked(ctx, sub); ok {
+			unlockLib, lerr := c.deps.SubLock.Acquire(ctx, subID)
+			if lerr != nil {
+				return nil, lerr
+			}
+			latest, gerr := c.deps.Repo.GetSubscribe(ctx, subID)
+			if gerr != nil || latest == nil {
+				unlockLib()
+				if gerr != nil {
+					return nil, gerr
 				}
-				if c.deps.Logger != nil {
-					c.deps.Logger.InfoContext(ctx, "媒体库已存在完整资源，订阅自动归档并跳过重复下载",
-						"sub_id", sub.ID,
-						"name", sub.Name,
-						"type", string(sub.Type),
-						"season", sub.Season,
-						"trigger", trigger,
-					)
-				}
-				round.SkipReason = "媒体库中已存在完整电影或全季剧集，已自动完成归档"
+				round.SkipReason = "订阅已归档或被删除"
 				return round, nil
 			}
-			if changed {
-				_ = c.rebaseAndSaveWithSnapshotLocked(ctx, sub, initSnap, nil)
-			}
-			// 非洗版且已无缺集（无版本规则或单条启用非洗版规则均已集齐），跳过本轮搜索与下载
-			_, _, isSingleNonBest := singleEnabledNonBestVersionRule(sub)
-			if !sub.BestVersion && sub.State != SubscribeStateHold && !hasEnabledBestVersionRule(sub) && (len(sub.VersionRules) == 0 || isSingleNonBest) {
-				round.SkipReason = "媒体库已覆盖全部订阅集数，跳过重复搜索与下载"
-				return round, nil
-			}
-		} else if changed {
-			_ = c.rebaseAndSaveWithSnapshotLocked(ctx, sub, initSnap, nil)
-			if c.deps.Logger != nil {
-				c.deps.Logger.InfoContext(ctx, "已对照媒体库同步订阅缺集状态",
-					"sub_id", sub.ID,
-					"name", sub.Name,
-					"season", sub.Season,
-					"completed_count", len(sub.CompletedEpisodes),
-					"lack_episode", sub.LackEpisode,
-				)
+			libSnap := cloneSubscribeUserSnapshot(latest)
+			changed, alreadyComplete := c.applyPresenceResultToSub(latest, presence)
+			if alreadyComplete {
+				allCollected, wantHold, wantKeepBest, topTierReached := c.evaluateCollectionCompletion(ctx, latest)
+				if allCollected && !wantHold && (!wantKeepBest || topTierReached) {
+					_ = c.deps.Repo.ArchiveSubscribe(ctx, latest)
+					unlockLib()
+					if c.deps.Events != nil {
+						c.deps.Events.Publish(ctx, domain.EventSubscribeComplete, latest)
+					}
+					if c.deps.Logger != nil {
+						c.deps.Logger.InfoContext(ctx, "媒体库已存在完整资源，订阅自动归档并跳过重复下载",
+							"sub_id", latest.ID,
+							"name", latest.Name,
+							"type", string(latest.Type),
+							"season", latest.Season,
+							"trigger", trigger,
+						)
+					}
+					round.SkipReason = "媒体库中已存在完整电影或全季剧集，已自动完成归档"
+					return round, nil
+				}
+				if changed {
+					_ = c.rebaseAndSaveWithSnapshotLocked(ctx, latest, libSnap, nil)
+				}
+				unlockLib()
+				sub = latest
+				initSnap = cloneSubscribeUserSnapshot(sub)
+				initSitesEmpty = len(sub.Sites) == 0
+				// 非洗版且已无缺集（无版本规则或单条启用非洗版规则均已集齐），跳过本轮搜索与下载
+				_, _, isSingleNonBest := singleEnabledNonBestVersionRule(sub)
+				if !sub.BestVersion && sub.State != SubscribeStateHold && !hasEnabledBestVersionRule(sub) && (len(sub.VersionRules) == 0 || isSingleNonBest) {
+					round.SkipReason = "媒体库已覆盖全部订阅集数，跳过重复搜索与下载"
+					return round, nil
+				}
+			} else {
+				if changed {
+					_ = c.rebaseAndSaveWithSnapshotLocked(ctx, latest, libSnap, nil)
+					if c.deps.Logger != nil {
+						c.deps.Logger.InfoContext(ctx, "已对照媒体库同步订阅缺集状态",
+							"sub_id", latest.ID,
+							"name", latest.Name,
+							"season", latest.Season,
+							"completed_count", len(latest.CompletedEpisodes),
+							"lack_episode", latest.LackEpisode,
+						)
+					}
+				}
+				unlockLib()
+				sub = latest
+				initSnap = cloneSubscribeUserSnapshot(sub)
+				initSitesEmpty = len(sub.Sites) == 0
 			}
 		}
 	}
@@ -2489,10 +2572,14 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 		}
 	}
 
-	// 持久化决策追踪卡（对敏感参数先脱敏后滚动保留近 20 轮至 subscribe.decision_summary）并写前 Rebase 合并防丢并发更新
+	// 持久化决策追踪卡（短持 SubLock 将本轮状态变迁、回填、优先级与脱敏决策轮次合并到最新行，绝不覆写并发 PUT 与入库回消）
 	sanitizedRound := SanitizeDecisionRound(round)
-	appendDecisionRound(sub, *sanitizedRound)
-	if err := c.rebaseAndSaveWithSnapshotLocked(ctx, sub, initSnap, sanitizedRound); err != nil {
+	unlockSave, lerr := c.deps.SubLock.Acquire(ctx, subID)
+	if lerr != nil {
+		return sanitizedRound, lerr
+	}
+	defer unlockSave()
+	if err := c.rebaseSearchOutcomeAndSaveLocked(ctx, sub, initSnap, initSitesEmpty, sanitizedRound); err != nil {
 		return sanitizedRound, err
 	}
 	return sanitizedRound, nil
@@ -3919,6 +4006,108 @@ func (c *SubscribeChain) rebaseAndSaveWithSnapshotLocked(
 	sub.DecisionSummary = SanitizeDecisionHistory(sub.DecisionSummary)
 	sub.LastUpdate = c.deps.NowFunc().Format("2006-01-02 15:04:05")
 	return c.deps.Repo.SaveSubscribe(ctx, sub)
+}
+
+// rebaseSearchOutcomeAndSaveLocked 面向无锁网络搜索阶段的写前 Rebase：
+// 以数据库最新行 latest 为基座（天然完整保留搜索期间的并发 PUT 用户编辑与 EventBus 入库回消结果），
+// 仅叠加本轮搜索自身产生的增量（N->R 状态推进、自动回填字段、单调递增优先级与本轮决策记录）。
+func (c *SubscribeChain) rebaseSearchOutcomeAndSaveLocked(
+	ctx context.Context,
+	sub *SubscribeRecord,
+	initSnap subscribeUserSnapshot,
+	initSitesEmpty bool,
+	appendedRound *DecisionRoundSummary,
+) error {
+	latest, err := c.deps.Repo.GetSubscribe(ctx, sub.ID)
+	if err != nil {
+		return err
+	}
+	if latest == nil {
+		// 搜索期间已被入库自动归档或用户主动删除，不再回写复活
+		return nil
+	}
+	// 1. 状态变迁：仅当最新行仍处于新建态 'N' 且本轮推进为 'R' 时应用；绝不覆盖并发暂停/待机/洗版待机态
+	if latest.State == SubscribeStateNew && sub.State == SubscribeStateRunning {
+		latest.State = SubscribeStateRunning
+	}
+	// 2. 元数据缺失项补全
+	if latest.MediaCategory == "" && sub.MediaCategory != "" {
+		latest.MediaCategory = sub.MediaCategory
+	}
+	if latest.IMDBID == "" && sub.IMDBID != "" {
+		latest.IMDBID = sub.IMDBID
+	}
+	// 3. 首下自动回填字段：仅当本轮发生回填且用户期间未并发修改该字段时生效
+	if sub.Quality != initSnap.Quality && latest.Quality == initSnap.Quality {
+		latest.Quality = sub.Quality
+	}
+	if sub.Resolution != initSnap.Resolution && latest.Resolution == initSnap.Resolution {
+		latest.Resolution = sub.Resolution
+	}
+	if sub.Effect != initSnap.Effect && latest.Effect == initSnap.Effect {
+		latest.Effect = sub.Effect
+	}
+	if sub.Include != initSnap.Include && latest.Include == initSnap.Include {
+		latest.Include = sub.Include
+	}
+	if initSitesEmpty && len(sub.Sites) > 0 && len(latest.Sites) == 0 {
+		latest.Sites = append([]int64(nil), sub.Sites...)
+	}
+	if sub.Note != nil {
+		if bf, ok := sub.Note["backfill_fields"]; ok {
+			if latest.Note == nil {
+				latest.Note = make(map[string]any)
+			}
+			latest.Note["backfill_fields"] = bf
+		}
+	}
+	// 4. 单调优先级合并（不覆盖并发入库回消的 CompletedEpisodes / MissingEpisodes / ExistingRelPaths / LackEpisode）
+	if len(sub.EpisodePriority) > 0 {
+		if latest.EpisodePriority == nil {
+			latest.EpisodePriority = make(map[string]int, len(sub.EpisodePriority))
+		}
+		for epKey, pri := range sub.EpisodePriority {
+			if pri > latest.EpisodePriority[epKey] {
+				latest.EpisodePriority[epKey] = pri
+			}
+		}
+	}
+	if sub.CurrentPriority > latest.CurrentPriority {
+		latest.CurrentPriority = sub.CurrentPriority
+	}
+	if len(sub.VersionProgress) > 0 {
+		if latest.VersionProgress == nil {
+			latest.VersionProgress = make(map[string]VersionProgress, len(sub.VersionProgress))
+		}
+		for vid, subVP := range sub.VersionProgress {
+			lVP := latest.VersionProgress[vid]
+			if len(subVP.EpisodePriority) > 0 {
+				if lVP.EpisodePriority == nil {
+					lVP.EpisodePriority = make(map[string]int, len(subVP.EpisodePriority))
+				}
+				for epKey, pri := range subVP.EpisodePriority {
+					if pri > lVP.EpisodePriority[epKey] {
+						lVP.EpisodePriority[epKey] = pri
+					}
+				}
+			}
+			if subVP.CurrentPriority > lVP.CurrentPriority {
+				lVP.CurrentPriority = subVP.CurrentPriority
+			}
+			latest.VersionProgress[vid] = lVP
+		}
+	}
+	// 5. 合并本轮决策摘要（保留并发写入的历史轮次，避免重复脱敏存量轮次）
+	if appendedRound != nil {
+		appendDecisionRound(latest, *appendedRound)
+	}
+	cleanEmptyMissingSeasonKeys(latest)
+	latest.LastUpdate = c.deps.NowFunc().Format("2006-01-02 15:04:05")
+	if err := c.deps.Repo.SaveSubscribe(ctx, latest); err != nil {
+		return err
+	}
+	*sub = *latest
+	return nil
 }
 
 func cleanEmptyMissingSeasonKeys(sub *SubscribeRecord) {
@@ -6605,14 +6794,29 @@ func (c *SubscribeChain) verifyCandidateSameWork(
 
 // applyLibraryPresenceToSub 查询媒体库存在状态并原地合并进 sub 的已完成集与缺集状态。
 // 返回 (changed, alreadyComplete)：changed 表示订阅状态发生变化需落盘；alreadyComplete 表示非缺集已完整在库。
-func (c *SubscribeChain) applyLibraryPresenceToSub(ctx context.Context, sub *SubscribeRecord) (changed bool, alreadyComplete bool) {
+func (c *SubscribeChain) fetchLibraryPresenceUnlocked(ctx context.Context, sub *SubscribeRecord) (LibraryPresence, bool) {
 	if c == nil || c.deps.LibraryChecker == nil || sub == nil || sub.SkipLibraryCheck {
-		return false, false
+		return LibraryPresence{}, false
 	}
 	lctx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	presence, err := c.deps.LibraryChecker.CheckLibraryPresence(lctx, sub)
 	cancel()
 	if err != nil {
+		return LibraryPresence{}, false
+	}
+	return presence, true
+}
+
+func (c *SubscribeChain) applyLibraryPresenceToSub(ctx context.Context, sub *SubscribeRecord) (changed bool, alreadyComplete bool) {
+	presence, ok := c.fetchLibraryPresenceUnlocked(ctx, sub)
+	if !ok {
+		return false, false
+	}
+	return c.applyPresenceResultToSub(sub, presence)
+}
+
+func (c *SubscribeChain) applyPresenceResultToSub(sub *SubscribeRecord, presence LibraryPresence) (changed bool, alreadyComplete bool) {
+	if sub == nil || sub.SkipLibraryCheck {
 		return false, false
 	}
 
@@ -6842,6 +7046,10 @@ func (c *SubscribeChain) SyncActiveSubscribesWithLibrary(ctx context.Context) (u
 		if ref == nil || ref.SkipLibraryCheck {
 			continue
 		}
+		presence, ok := c.fetchLibraryPresenceUnlocked(ctx, ref)
+		if !ok {
+			continue
+		}
 		unlock, lerr := c.deps.SubLock.Acquire(ctx, ref.ID)
 		if lerr != nil {
 			continue
@@ -6852,7 +7060,7 @@ func (c *SubscribeChain) SyncActiveSubscribesWithLibrary(ctx context.Context) (u
 			continue
 		}
 		initSnap := cloneSubscribeUserSnapshot(sub)
-		changed, alreadyComplete := c.applyLibraryPresenceToSub(ctx, sub)
+		changed, alreadyComplete := c.applyPresenceResultToSub(sub, presence)
 		if alreadyComplete {
 			allCollected, wantHold, wantKeepBest, topTierReached := c.evaluateCollectionCompletion(ctx, sub)
 			if allCollected && !wantHold && (!wantKeepBest || topTierReached) {

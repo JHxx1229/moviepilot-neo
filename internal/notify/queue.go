@@ -101,6 +101,15 @@ type queuedTask struct {
 	msg domain.NotificationMessage
 }
 
+type channelWorker struct {
+	key     string
+	queue   chan queuedTask
+	running bool
+	stopCh  chan struct{}
+	doneCh  chan struct{}
+	cancel  context.CancelFunc
+}
+
 // ChannelRegistration 封装通知驱动及其允许接收的业务分类开关（switchs 为空表示接收全部分类）。
 type ChannelRegistration struct {
 	Driver   ChannelDriver
@@ -108,7 +117,7 @@ type ChannelRegistration struct {
 	Switches []string // 如 ["资源下载", "整理入库", "订阅"]；为空表示接收全部
 }
 
-// Dispatcher 实现 domain.NotificationSender 窄接口、多渠道分发与 1000 容量有界异步重试队列。
+// Dispatcher 实现 domain.NotificationSender 窄接口、多渠道分发与按渠道隔离的有界异步重试队列。
 type Dispatcher struct {
 	opts QueueOptions
 
@@ -117,18 +126,16 @@ type Dispatcher struct {
 	channelTypes   map[string]string
 	channelSwitchs map[string]map[string]bool
 	globalSwitchs  map[string]bool // 显式配置为关闭（false）的分类
+	workers        map[string]*channelWorker
 	running        bool
 	closed         bool
-	queue          chan queuedTask
-	stopCh         chan struct{}
-	doneCh         chan struct{}
-	wCancel        context.CancelFunc
+	baseCtx        context.Context
 }
 
 // 编译期断言 Dispatcher 满足 L0 domain.NotificationSender 窄接口。
 var _ domain.NotificationSender = (*Dispatcher)(nil)
 
-// NewDispatcher 创建多渠道通知分发器（默认 1000 容量队列与 5s 停机排空）。
+// NewDispatcher 创建多渠道通知分发器（每渠道独立有界队列与独立 worker，故障隔离零队头阻塞）。
 func NewDispatcher(opts QueueOptions) *Dispatcher {
 	if opts.Capacity <= 0 {
 		opts.Capacity = DefaultQueueCapacity
@@ -154,7 +161,7 @@ func NewDispatcher(opts QueueOptions) *Dispatcher {
 		channelTypes:   make(map[string]string),
 		channelSwitchs: make(map[string]map[string]bool),
 		globalSwitchs:  make(map[string]bool),
-		queue:          make(chan queuedTask, opts.Capacity),
+		workers:        make(map[string]*channelWorker),
 	}
 }
 
@@ -175,24 +182,80 @@ func (d *Dispatcher) activeLogger() *slog.Logger {
 	return l
 }
 
+func (d *Dispatcher) ensureWorkerLocked(key string) *channelWorker {
+	if d.workers == nil {
+		d.workers = make(map[string]*channelWorker)
+	}
+	cw, ok := d.workers[key]
+	if !ok {
+		cw = &channelWorker{
+			key:   key,
+			queue: make(chan queuedTask, d.opts.Capacity),
+		}
+		d.workers[key] = cw
+	}
+	if d.running && !d.closed && !cw.running {
+		d.startChannelWorkerLocked(cw)
+	}
+	return cw
+}
+
+func (d *Dispatcher) startChannelWorkerLocked(cw *channelWorker) {
+	parent := d.baseCtx
+	if parent == nil {
+		parent = context.Background()
+	}
+	wCtx, wCancel := context.WithCancel(parent)
+	stopCh := make(chan struct{})
+	doneCh := make(chan struct{})
+	cw.running = true
+	cw.stopCh = stopCh
+	cw.doneCh = doneCh
+	cw.cancel = wCancel
+	go d.runChannelWorker(wCtx, cw.key, cw.queue, stopCh, doneCh)
+}
+
 // Register 注册通知渠道驱动（按小写渠道名索引）。
 func (d *Dispatcher) Register(driver ChannelDriver) {
 	if driver == nil {
 		return
 	}
+	key := strings.ToLower(strings.TrimSpace(driver.Name()))
+	if key == "" {
+		return
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.channels[strings.ToLower(strings.TrimSpace(driver.Name()))] = driver
+	d.channels[key] = driver
+	d.ensureWorkerLocked(key)
 }
 
 // Unregister 注销指定名称的通知渠道。
 func (d *Dispatcher) Unregister(name string) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
 	key := strings.ToLower(strings.TrimSpace(name))
+	var removed *channelWorker
+	d.mu.Lock()
 	delete(d.channels, key)
 	delete(d.channelTypes, key)
 	delete(d.channelSwitchs, key)
+	if cw, ok := d.workers[key]; ok {
+		delete(d.workers, key)
+		removed = cw
+	}
+	d.mu.Unlock()
+	stopDetachedChannelWorker(removed)
+}
+
+func stopDetachedChannelWorker(cw *channelWorker) {
+	if cw == nil || !cw.running {
+		return
+	}
+	if cw.stopCh != nil {
+		close(cw.stopCh)
+	}
+	if cw.cancel != nil {
+		cw.cancel()
+	}
 }
 
 // ReplaceAll 原子替换全部已注册通知渠道（用于配置热更新，零空窗期）。
@@ -243,12 +306,25 @@ func (d *Dispatcher) ReplaceAllWithMeta(regs []ChannelRegistration, globalDisabl
 			}
 		}
 	}
+	var removed []*channelWorker
 	d.mu.Lock()
 	d.channels = next
 	d.channelTypes = nextTypes
 	d.channelSwitchs = nextSwitches
 	d.globalSwitchs = nextGlobal
+	for k, cw := range d.workers {
+		if _, keep := next[k]; !keep {
+			delete(d.workers, k)
+			removed = append(removed, cw)
+		}
+	}
+	for k := range next {
+		d.ensureWorkerLocked(k)
+	}
 	d.mu.Unlock()
+	for _, cw := range removed {
+		stopDetachedChannelWorker(cw)
+	}
 }
 
 // normalizeNotificationCategory 归一化通知分类别名，确保 "整理"/"整理入库"、"下载"/"资源下载" 等完全互通。
@@ -291,7 +367,7 @@ func (d *Dispatcher) Channels() []string {
 	return out
 }
 
-// Start 启动后台异步发送 worker（幂等）。
+// Start 启动所有已注册渠道的独立后台异步发送 worker（幂等）。
 func (d *Dispatcher) Start(ctx context.Context) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -302,20 +378,20 @@ func (d *Dispatcher) Start(ctx context.Context) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	wCtx, wCancel := context.WithCancel(ctx)
-	stopCh := make(chan struct{})
-	doneCh := make(chan struct{})
-
+	d.baseCtx = ctx
 	d.running = true
 	d.closed = false
-	d.stopCh = stopCh
-	d.doneCh = doneCh
-	d.wCancel = wCancel
-
-	go d.runWorker(wCtx, stopCh, doneCh)
+	for k := range d.channels {
+		d.ensureWorkerLocked(k)
+	}
+	for _, cw := range d.workers {
+		if !cw.running {
+			d.startChannelWorkerLocked(cw)
+		}
+	}
 }
 
-// Close 停止接收新入队消息，并在 ctx 期限内（默认 5s）将已入队消息优雅排空。
+// Close 停止接收新入队消息，并在 ctx 期限内（默认 5s）并发排空所有渠道的独立队列（单渠道故障绝不拖累健康渠道排空）。
 func (d *Dispatcher) Close(ctx context.Context) error {
 	d.mu.Lock()
 	d.closed = true
@@ -323,23 +399,24 @@ func (d *Dispatcher) Close(ctx context.Context) error {
 		d.mu.Unlock()
 		return nil
 	}
-	stopCh := d.stopCh
-	doneCh := d.doneCh
-	wCancel := d.wCancel
 	d.running = false
-	d.stopCh = nil
-	d.doneCh = nil
-	d.wCancel = nil
+	snapshot := make([]*channelWorker, 0, len(d.workers))
+	for _, cw := range d.workers {
+		if cw != nil && cw.running {
+			cw.running = false
+			snapshot = append(snapshot, cw)
+		}
+	}
 	d.mu.Unlock()
 
-	if stopCh != nil {
-		close(stopCh)
-	}
-	if doneCh == nil {
-		if wCancel != nil {
-			wCancel()
-		}
+	if len(snapshot) == 0 {
 		return nil
+	}
+
+	for _, cw := range snapshot {
+		if cw.stopCh != nil {
+			close(cw.stopCh)
+		}
 	}
 
 	drainCtx := ctx
@@ -352,50 +429,93 @@ func (d *Dispatcher) Close(ctx context.Context) error {
 		defer cancel()
 	}
 
+	allDone := make(chan struct{})
+	go func() {
+		for _, cw := range snapshot {
+			if cw.doneCh != nil {
+				<-cw.doneCh
+			}
+		}
+		close(allDone)
+	}()
+
 	select {
-	case <-doneCh:
-		if wCancel != nil {
-			wCancel()
+	case <-allDone:
+		for _, cw := range snapshot {
+			if cw.cancel != nil {
+				cw.cancel()
+			}
 		}
 		return nil
 	case <-drainCtx.Done():
-		if wCancel != nil {
-			wCancel()
+		for _, cw := range snapshot {
+			if cw.cancel != nil {
+				cw.cancel()
+			}
 		}
-		<-doneCh
-		return fmt.Errorf("通知队列排空超时，剩余 %d 条: %w", len(d.queue), drainCtx.Err())
+		<-allDone
+		return fmt.Errorf("通知队列排空超时，剩余 %d 条: %w", d.QueueLen(), drainCtx.Err())
 	}
 }
 
-// QueueLen 返回当前队列中待处理消息数量。
+// QueueLen 返回所有渠道独立队列中待处理消息总数。
 func (d *Dispatcher) QueueLen() int {
-	return len(d.queue)
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	total := 0
+	for _, cw := range d.workers {
+		total += len(cw.queue)
+	}
+	return total
 }
 
-// Enqueue 非阻塞将通知压入 1000 容量有界队列；队列满或已关闭时立即返回错误不阻塞主链路。
+// Enqueue 非阻塞按目标渠道拆路压入各自独立有界队列；单渠道慢/故障绝不阻塞其他健康渠道。
 func (d *Dispatcher) Enqueue(msg domain.NotificationMessage) error {
-	d.mu.RLock()
-	closed := d.closed
-	d.mu.RUnlock()
-	if closed {
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
 		return ErrDispatcherClosed
 	}
-	select {
-	case d.queue <- queuedTask{msg: msg}:
-		return nil
-	default:
-		if logger := d.activeLogger(); logger != nil {
-			logger.Warn("异步通知队列已满，消息被丢弃",
-				"channel", msg.Channel,
-				"mtype", msg.MType,
-				"title", msg.Title,
-				"queue_len", len(d.queue),
-				"capacity", cap(d.queue),
-				"reason", "queue_full",
-			)
+	targetKeys, err := d.resolveTargetKeysLocked(msg.Channel, msg.MType)
+	if err != nil {
+		d.mu.Unlock()
+		if d.opts.OnError != nil {
+			d.opts.OnError(msg.Channel, msg, err)
 		}
+		return nil
+	}
+	if len(targetKeys) == 0 {
+		d.mu.Unlock()
+		return nil
+	}
+	queues := make([]*channelWorker, 0, len(targetKeys))
+	for _, k := range targetKeys {
+		queues = append(queues, d.ensureWorkerLocked(k))
+	}
+	d.mu.Unlock()
+
+	enqueued := 0
+	for _, cw := range queues {
+		select {
+		case cw.queue <- queuedTask{msg: msg}:
+			enqueued++
+		default:
+			if logger := d.activeLogger(); logger != nil {
+				logger.Warn("异步通知队列已满，消息被丢弃",
+					"channel", cw.key,
+					"mtype", msg.MType,
+					"title", msg.Title,
+					"queue_len", len(cw.queue),
+					"capacity", cap(cw.queue),
+					"reason", "queue_full",
+				)
+			}
+		}
+	}
+	if enqueued == 0 {
 		return ErrQueueFull
 	}
+	return nil
 }
 
 // Send 同步发送通知消息（含 4xx 不重试、网络/5xx/429 退避重试），实现 domain.NotificationSender。
@@ -463,10 +583,7 @@ func (d *Dispatcher) Edit(ctx context.Context, msg domain.NotificationMessage) e
 	return firstErr
 }
 
-func (d *Dispatcher) resolveTargetsForMessage(channel, mtype string) ([]ChannelDriver, error) {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-
+func (d *Dispatcher) resolveTargetKeysLocked(channel, mtype string) ([]string, error) {
 	normCat := normalizeNotificationCategory(mtype)
 	if normCat != "" && d.globalSwitchs[normCat] {
 		return nil, nil
@@ -474,15 +591,14 @@ func (d *Dispatcher) resolveTargetsForMessage(channel, mtype string) ([]ChannelD
 
 	ch := strings.ToLower(strings.TrimSpace(channel))
 	if ch != "" {
-		if drv, ok := d.channels[ch]; ok {
+		if _, ok := d.channels[ch]; ok {
 			if normCat != "" {
 				if swSet := d.channelSwitchs[ch]; len(swSet) > 0 && !swSet[normCat] {
 					return nil, nil
 				}
 			}
-			return []ChannelDriver{drv}, nil
+			return []string{ch}, nil
 		}
-		// 按渠道名称未命中时，回退按渠道类型（如 "telegram"）匹配所有已启用且允许该业务开关的同类型渠道
 		names := make([]string, 0)
 		matchedByType := false
 		for k, tp := range d.channelTypes {
@@ -493,15 +609,15 @@ func (d *Dispatcher) resolveTargetsForMessage(channel, mtype string) ([]ChannelD
 		}
 		if matchedByType {
 			sort.Strings(names)
-			out := make([]ChannelDriver, 0, len(names))
+			out := make([]string, 0, len(names))
 			for _, k := range names {
 				if normCat != "" {
 					if swSet := d.channelSwitchs[k]; len(swSet) > 0 && !swSet[normCat] {
 						continue
 					}
 				}
-				if drv, ok := d.channels[k]; ok {
-					out = append(out, drv)
+				if _, ok := d.channels[k]; ok {
+					out = append(out, k)
 				}
 			}
 			return out, nil
@@ -516,14 +632,31 @@ func (d *Dispatcher) resolveTargetsForMessage(channel, mtype string) ([]ChannelD
 		names = append(names, k)
 	}
 	sort.Strings(names)
-	out := make([]ChannelDriver, 0, len(names))
+	out := make([]string, 0, len(names))
 	for _, k := range names {
 		if normCat != "" {
 			if swSet := d.channelSwitchs[k]; len(swSet) > 0 && !swSet[normCat] {
 				continue
 			}
 		}
-		out = append(out, d.channels[k])
+		out = append(out, k)
+	}
+	return out, nil
+}
+
+func (d *Dispatcher) resolveTargetsForMessage(channel, mtype string) ([]ChannelDriver, error) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+
+	keys, err := d.resolveTargetKeysLocked(channel, mtype)
+	if err != nil || len(keys) == 0 {
+		return nil, err
+	}
+	out := make([]ChannelDriver, 0, len(keys))
+	for _, k := range keys {
+		if drv, ok := d.channels[k]; ok {
+			out = append(out, drv)
+		}
 	}
 	return out, nil
 }
@@ -532,7 +665,7 @@ func (d *Dispatcher) resolveTargets(channel string) ([]ChannelDriver, error) {
 	return d.resolveTargetsForMessage(channel, "")
 }
 
-func (d *Dispatcher) runWorker(ctx context.Context, stopCh <-chan struct{}, doneCh chan<- struct{}) {
+func (d *Dispatcher) runChannelWorker(ctx context.Context, channelKey string, queue <-chan queuedTask, stopCh <-chan struct{}, doneCh chan<- struct{}) {
 	defer close(doneCh)
 
 	for {
@@ -540,26 +673,32 @@ func (d *Dispatcher) runWorker(ctx context.Context, stopCh <-chan struct{}, done
 		case <-ctx.Done():
 			return
 		case <-stopCh:
-			// 停机优雅排空：清空队列中全部存量消息，直至队空或上层 drainCtx 超时取消 ctx
+			// 停机优雅排空：清空当前渠道队列中全部存量消息，直至队空或上层 drainCtx 超时取消 ctx
 			for {
 				select {
 				case <-ctx.Done():
 					return
-				case task := <-d.queue:
-					d.processQueuedTask(ctx, task)
+				case task := <-queue:
+					d.processChannelTask(ctx, channelKey, task)
 				default:
 					return
 				}
 			}
-		case task := <-d.queue:
-			d.processQueuedTask(ctx, task)
+		case task := <-queue:
+			d.processChannelTask(ctx, channelKey, task)
 		}
 	}
 }
 
-func (d *Dispatcher) processQueuedTask(ctx context.Context, task queuedTask) {
-	if _, err := d.Send(ctx, task.msg); err != nil && d.opts.OnError != nil {
-		d.opts.OnError(task.msg.Channel, task.msg, err)
+func (d *Dispatcher) processChannelTask(ctx context.Context, channelKey string, task queuedTask) {
+	d.mu.RLock()
+	drv := d.channels[channelKey]
+	d.mu.RUnlock()
+	if drv == nil {
+		return
+	}
+	if _, err := d.sendWithRetry(ctx, drv, task.msg); err != nil && d.opts.OnError != nil {
+		d.opts.OnError(drv.Name(), task.msg, err)
 	}
 }
 

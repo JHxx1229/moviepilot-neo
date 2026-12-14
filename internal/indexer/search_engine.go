@@ -172,52 +172,68 @@ func (e *SearchEngine) cachedSearchSite(ctx context.Context, site *ResolvedSite,
 	e.flights[cacheKey] = fl
 	e.flightMu.Unlock()
 
-	defer func() {
-		e.flightMu.Lock()
-		delete(e.flights, cacheKey)
-		e.flightMu.Unlock()
-		close(fl.done)
-	}()
-
-	release, err := e.acquireSiteSlot(ctx, site.Def.Domain)
-	if err != nil {
-		fl.err = err
-		return SpiderResult{}, err
+	// 分离单飞请求上下文与首个调用方 ctx，避免首请求取消/断连连带毒化同源并发等待者
+	flightTimeout := siteRequestTimeout(site) + 5*time.Second
+	if flightTimeout < 20*time.Second {
+		flightTimeout = 20 * time.Second
 	}
-	defer release()
+	flightCtx, flightCancel := context.WithTimeout(context.WithoutCancel(ctx), flightTimeout)
 
-	res, err := e.spiders.SearchSite(ctx, site, kw, mtype, category, page)
-	fl.res = res
-	fl.err = err
-	if err == nil && !res.AuthFailed {
-		e.cacheMu.Lock()
-		if e.searchCache == nil {
-			e.searchCache = make(map[string]siteSearchCacheEntry)
+	go func() {
+		defer flightCancel()
+		defer func() {
+			e.flightMu.Lock()
+			delete(e.flights, cacheKey)
+			e.flightMu.Unlock()
+			close(fl.done)
+		}()
+
+		release, err := e.acquireSiteSlot(flightCtx, site.Def.Domain)
+		if err != nil {
+			fl.err = err
+			return
 		}
-		if len(e.searchCache) >= 512 {
-			// 惰性清理过期项，防止无界增长
-			cutoff := time.Now()
-			for k, v := range e.searchCache {
-				if cutoff.After(v.expiresAt) {
-					delete(e.searchCache, k)
-				}
+		defer release()
+
+		res, err := e.spiders.SearchSite(flightCtx, site, kw, mtype, category, page)
+		fl.res = res
+		fl.err = err
+		if err == nil && !res.AuthFailed {
+			e.cacheMu.Lock()
+			if e.searchCache == nil {
+				e.searchCache = make(map[string]siteSearchCacheEntry)
 			}
 			if len(e.searchCache) >= 512 {
-				for k := range e.searchCache {
-					delete(e.searchCache, k)
-					if len(e.searchCache) < 384 {
-						break
+				// 惰性清理过期项，防止无界增长
+				cutoff := time.Now()
+				for k, v := range e.searchCache {
+					if cutoff.After(v.expiresAt) {
+						delete(e.searchCache, k)
+					}
+				}
+				if len(e.searchCache) >= 512 {
+					for k := range e.searchCache {
+						delete(e.searchCache, k)
+						if len(e.searchCache) < 384 {
+							break
+						}
 					}
 				}
 			}
+			e.searchCache[cacheKey] = siteSearchCacheEntry{
+				res:       res,
+				expiresAt: time.Now().Add(120 * time.Second),
+			}
+			e.cacheMu.Unlock()
 		}
-		e.searchCache[cacheKey] = siteSearchCacheEntry{
-			res:       res,
-			expiresAt: time.Now().Add(120 * time.Second),
-		}
-		e.cacheMu.Unlock()
+	}()
+
+	select {
+	case <-fl.done:
+		return fl.res, fl.err
+	case <-ctx.Done():
+		return SpiderResult{}, ctx.Err()
 	}
-	return res, err
 }
 
 // SetLogger 注入搜索板块结构化日志记录器（由 L4 装配 ScopeSearch）。
@@ -277,6 +293,7 @@ func (e *SearchEngine) Search(ctx context.Context, req SearchRequest, emit func(
 	startAt := time.Now()
 	var (
 		mu             sync.Mutex
+		emitMu         sync.Mutex
 		dedupSeen      = make(map[string]struct{})
 		allItems       []SearchResultItem
 		pendingBuf     []SearchResultItem
@@ -293,22 +310,28 @@ func (e *SearchEngine) Search(ctx context.Context, req SearchRequest, emit func(
 		siteSummaries  []string
 	)
 
-	flushLocked := func(force bool) {
+	safeEmit := func(ev SearchSSEEvent) {
+		emitMu.Lock()
+		emit(ev)
+		emitMu.Unlock()
+	}
+
+	takeFlushEventLocked := func(force bool) *SearchSSEEvent {
 		if len(pendingBuf) == 0 {
-			return
+			return nil
 		}
 		if !force && len(pendingBuf) < req.FlushBatchSize && time.Since(lastFlushAt) < req.FlushInterval {
-			return
+			return nil
 		}
 		batch := make([]SearchResultItem, len(pendingBuf))
 		copy(batch, pendingBuf)
 		pendingBuf = pendingBuf[:0]
 		lastFlushAt = time.Now()
-		emit(SearchSSEEvent{
+		return &SearchSSEEvent{
 			Event: SSEEventAppend,
 			Items: batch,
 			Total: len(allItems),
-		})
+		}
 	}
 
 	// 初始化所有待搜站点进度快照，保证前端首帧即准确展示 N/M 站与单站命中数
@@ -337,7 +360,7 @@ func (e *SearchEngine) Search(ctx context.Context, req SearchRequest, emit func(
 		return out
 	}
 
-	emit(SearchSSEEvent{
+	safeEmit(SearchSSEEvent{
 		Event:      SSEEventProgress,
 		Progress:   0,
 		Text:       "开始多站并发搜索...",
@@ -357,7 +380,7 @@ func (e *SearchEngine) Search(ctx context.Context, req SearchRequest, emit func(
 		}
 	}
 
-	// 定时 1s 刷盘协程，保证低速站点也有平滑 SSE 输出
+	// 定时 1s 刷盘协程，保证低速站点也有平滑 SSE 输出（锁外发送网络帧，绝不阻塞搜索 worker）
 	stopFlush := make(chan struct{})
 	var flushWG sync.WaitGroup
 	flushWG.Add(1)
@@ -373,8 +396,11 @@ func (e *SearchEngine) Search(ctx context.Context, req SearchRequest, emit func(
 				return
 			case <-ticker.C:
 				mu.Lock()
-				flushLocked(true)
+				ev := takeFlushEventLocked(true)
 				mu.Unlock()
+				if ev != nil {
+					safeEmit(*ev)
+				}
 			}
 		}
 	}()
@@ -392,12 +418,13 @@ func (e *SearchEngine) Search(ctx context.Context, req SearchRequest, emit func(
 			defer wg.Done()
 			select {
 			case sem <- struct{}{}:
-				defer func() { <-sem }()
 			case <-searchCtx.Done():
 				return
 			}
 
 			outcome := e.searchSingleSite(searchCtx, st, keywords, req)
+			// 单站抓取完成即刻归还并发槽位，避免慢客户端 SSE Flush 占用站点并发配额
+			<-sem
 
 			mu.Lock()
 			rawTotal += outcome.rawCount
@@ -441,7 +468,7 @@ func (e *SearchEngine) Search(ctx context.Context, req SearchRequest, emit func(
 				allItems = append(allItems, it)
 				pendingBuf = append(pendingBuf, it)
 			}
-			flushLocked(false)
+			appendEv := takeFlushEventLocked(false)
 			doneSites++
 			if idx, ok := siteProgressIdx[strings.ToLower(strings.TrimSpace(st.Def.Domain))]; ok {
 				stStatus := "done"
@@ -452,7 +479,7 @@ func (e *SearchEngine) Search(ctx context.Context, req SearchRequest, emit func(
 				siteProgress[idx].Count = len(outcome.items)
 			}
 			pct := int(float64(doneSites) / float64(totalSites) * 95.0)
-			emit(SearchSSEEvent{
+			progressEv := SearchSSEEvent{
 				Event:      SSEEventProgress,
 				Progress:   pct,
 				Site:       st.Def.Domain,
@@ -460,8 +487,13 @@ func (e *SearchEngine) Search(ctx context.Context, req SearchRequest, emit func(
 				Total:      len(allItems),
 				TotalSites: len(siteProgress),
 				Sites:      snapshotSites(),
-			})
+			}
 			mu.Unlock()
+
+			if appendEv != nil {
+				safeEmit(*appendEv)
+			}
+			safeEmit(progressEv)
 		}(site)
 	}
 
@@ -470,10 +502,13 @@ func (e *SearchEngine) Search(ctx context.Context, req SearchRequest, emit func(
 	flushWG.Wait()
 
 	mu.Lock()
-	flushLocked(true)
+	tailAppendEv := takeFlushEventLocked(true)
 	finalItems := make([]SearchResultItem, len(allItems))
 	copy(finalItems, allItems)
 	mu.Unlock()
+	if tailAppendEv != nil {
+		safeEmit(*tailAppendEv)
+	}
 
 	// 单站无关键词浏览时保留站点首页原始最新顺序；常规搜索按 L1-L3 EncodedPriority 降序、做种数降序、站点优先级升序重排
 	if !req.PreserveOrder {
@@ -490,13 +525,13 @@ func (e *SearchEngine) Search(ctx context.Context, req SearchRequest, emit func(
 		})
 	}
 
-	emit(SearchSSEEvent{
+	safeEmit(SearchSSEEvent{
 		Event:    SSEEventReplace,
 		Progress: 99,
 		Items:    finalItems,
 		Total:    len(finalItems),
 	})
-	emit(SearchSSEEvent{
+	safeEmit(SearchSSEEvent{
 		Event:    SSEEventDone,
 		Progress: 100,
 		Total:    len(finalItems),
@@ -648,15 +683,16 @@ kwLoop:
 			out.pagesFetched++
 			out.rawCount += len(res.Torrents)
 
+			isVideoSearch := req.ExpectedMedia != nil || req.MediaType == domain.MediaTypeMovie || req.MediaType == domain.MediaTypeTV
 			for _, tor := range res.Torrents {
 				// 影视搜索时先过滤纯音频/有声读物/原声大碟/电子书等非视频资源（含视频特征绝不误杀）
-				if (req.ExpectedMedia != nil || req.MediaType == domain.MediaTypeMovie || req.MediaType == domain.MediaTypeTV) &&
-					IsNonVideoTorrent(tor.Title, tor.Description, tor.SiteDomain, tor.Category) {
+				if isVideoSearch && IsNonVideoTorrent(tor.Title, tor.Description, tor.SiteDomain, tor.Category) {
 					out.mediaFiltered++
 					continue
 				}
-				item := e.evaluateItem(ctx, tor, req)
-				if req.ExpectedMedia != nil && !matchesExpectedMedia(item.Torrent, item.Parsed, req.ExpectedMedia) {
+				// 先解析再执行廉价的媒体身份与目标季淘汰，仅对留存的相关结果运行昂贵的 L1-L3 过滤与 Trace 分配
+				item := e.parseItem(siteCtx, tor, req)
+				if req.ExpectedMedia != nil && !matchesExpectedMediaChecked(item.Torrent, item.Parsed, req.ExpectedMedia, isVideoSearch) {
 					out.mediaFiltered++
 					continue
 				}
@@ -672,6 +708,7 @@ kwLoop:
 						continue
 					}
 				}
+				e.applyFilterToItem(siteCtx, &item, req)
 				if item.Decision != nil && !item.Decision.Passed {
 					out.l1Rejected++
 				}
@@ -737,7 +774,7 @@ func classifySiteSearchError(err error, authFailed bool) string {
 	}
 }
 
-func (e *SearchEngine) evaluateItem(ctx context.Context, tor domain.TorrentInfo, req SearchRequest) SearchResultItem {
+func (e *SearchEngine) parseItem(ctx context.Context, tor domain.TorrentInfo, req SearchRequest) SearchResultItem {
 	item := SearchResultItem{
 		Torrent: tor,
 		Media:   req.ExpectedMedia,
@@ -753,38 +790,52 @@ func (e *SearchEngine) evaluateItem(ctx context.Context, tor domain.TorrentInfo,
 			item.Parsed = parsed
 		}
 	}
-	if req.Filter != nil && !req.DisableFilter {
-		mediaCat := strings.TrimSpace(req.MediaCategory)
-		if mediaCat == "" && req.ExpectedMedia != nil {
-			mediaCat = strings.TrimSpace(req.ExpectedMedia.Category)
-		}
-		if mediaCat == "" {
-			mediaCat = strings.TrimSpace(req.Category)
-		}
-		if ma, ok := req.Filter.(domain.MediaAwareTorrentFilter); ok {
-			if dec, err := ma.EvaluateForMedia(ctx, req.FilterProfileName, domain.FilterMediaContext{
-				MediaType:        req.MediaType,
-				Category:         mediaCat,
-				OrderedRuleNames: req.FilterProfileNames,
-				Scene:            "search",
-			}, item.Parsed, &tor); err == nil {
-				item.Decision = dec
-			}
-		} else if dec, err := req.Filter.Evaluate(ctx, req.FilterProfileName, item.Parsed, &tor); err == nil {
+	return item
+}
+
+func (e *SearchEngine) applyFilterToItem(ctx context.Context, item *SearchResultItem, req SearchRequest) {
+	if item == nil || req.Filter == nil || req.DisableFilter {
+		return
+	}
+	mediaCat := strings.TrimSpace(req.MediaCategory)
+	if mediaCat == "" && req.ExpectedMedia != nil {
+		mediaCat = strings.TrimSpace(req.ExpectedMedia.Category)
+	}
+	if mediaCat == "" {
+		mediaCat = strings.TrimSpace(req.Category)
+	}
+	if ma, ok := req.Filter.(domain.MediaAwareTorrentFilter); ok {
+		if dec, err := ma.EvaluateForMedia(ctx, req.FilterProfileName, domain.FilterMediaContext{
+			MediaType:        req.MediaType,
+			Category:         mediaCat,
+			OrderedRuleNames: req.FilterProfileNames,
+			Scene:            "search",
+		}, item.Parsed, &item.Torrent); err == nil {
 			item.Decision = dec
 		}
+	} else if dec, err := req.Filter.Evaluate(ctx, req.FilterProfileName, item.Parsed, &item.Torrent); err == nil {
+		item.Decision = dec
 	}
+}
+
+func (e *SearchEngine) evaluateItem(ctx context.Context, tor domain.TorrentInfo, req SearchRequest) SearchResultItem {
+	item := e.parseItem(ctx, tor, req)
+	e.applyFilterToItem(ctx, &item, req)
 	return item
 }
 
 // matchesExpectedMedia 在按媒体（mediaid）精准搜站点资源时执行相关性过滤（对齐原版 Neo TorrentHelper.match_torrent），
 // 严格拦截非视频资源、电影/剧集跨类型混入、电影异年与缺年份误配、续集编号双向吞并及无关副标题撞词。
 func matchesExpectedMedia(tor domain.TorrentInfo, parsed *domain.ParsedMedia, media *domain.MediaInfo) bool {
+	return matchesExpectedMediaChecked(tor, parsed, media, false)
+}
+
+func matchesExpectedMediaChecked(tor domain.TorrentInfo, parsed *domain.ParsedMedia, media *domain.MediaInfo, alreadyCheckedVideo bool) bool {
 	if media == nil {
 		return true
 	}
 	// 0. 保守拦截纯音频/有声读物/原声大碟/电子书等非影视资源（含任意视频特征绝不误杀）
-	if IsNonVideoTorrent(tor.Title, tor.Description, tor.SiteDomain, tor.Category) {
+	if !alreadyCheckedVideo && IsNonVideoTorrent(tor.Title, tor.Description, tor.SiteDomain, tor.Category) {
 		return false
 	}
 	// 1. 强外部 ID 匹配（IMDb 精确匹配；TMDB 电影/剧集 ID 空间相互独立，不可跨类型命中）
