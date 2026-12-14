@@ -83,29 +83,146 @@ type DB struct {
 	schedWrites atomic.Int64
 }
 
-// touchesSQLTable 判断小写 SQL 写语句是否实际作用于指定表（精确边界匹配，避免 siteuserdata/subscribe/downloadhistory 等误伤 siteCache）。
-func touchesSQLTable(lowSQL, table string) bool {
-	for _, prefix := range []string{"into ", "update ", "from ", "table "} {
-		for _, tok := range []string{prefix + table, prefix + `"` + table + `"`} {
-			start := 0
-			for {
-				idx := strings.Index(lowSQL[start:], tok)
-				if idx < 0 {
-					break
+// nextSQLToken 从 lowSQL[pos:] 读取下一个轻量 SQL 词元（保留引号剥离与 '.' 分隔符），用于精确识别 DML/DDL 目标表名。
+func nextSQLToken(s string, pos int) (tok string, nextPos int, ok bool) {
+	n := len(s)
+	for pos < n {
+		ch := s[pos]
+		if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
+			pos++
+			continue
+		}
+		if ch == '-' && pos+1 < n && s[pos+1] == '-' {
+			pos += 2
+			for pos < n && s[pos] != '\n' {
+				pos++
+			}
+			continue
+		}
+		if ch == '/' && pos+1 < n && s[pos+1] == '*' {
+			pos += 2
+			for pos+1 < n && !(s[pos] == '*' && s[pos+1] == '/') {
+				pos++
+			}
+			if pos+1 < n {
+				pos += 2
+			} else {
+				pos = n
+			}
+			continue
+		}
+		break
+	}
+	if pos >= n {
+		return "", pos, false
+	}
+	ch := s[pos]
+	// 引号/方括号包裹的标识符
+	if ch == '"' || ch == '`' || ch == '[' {
+		closeCh := ch
+		if ch == '[' {
+			closeCh = ']'
+		}
+		start := pos + 1
+		pos++
+		for pos < n && s[pos] != closeCh {
+			pos++
+		}
+		ident := s[start:pos]
+		if pos < n {
+			pos++
+		}
+		return ident, pos, true
+	}
+	// 单引号字符串字面量整体跳过
+	if ch == '\'' {
+		pos++
+		for pos < n {
+			if s[pos] == '\'' {
+				pos++
+				if pos < n && s[pos] == '\'' {
+					pos++
+					continue
 				}
-				end := start + idx + len(tok)
-				if end >= len(lowSQL) {
-					return true
-				}
-				ch := lowSQL[end]
-				if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '(' || ch == ';' || ch == ',' {
-					return true
-				}
-				start = end
+				break
+			}
+			pos++
+		}
+		return "'", pos, true
+	}
+	if (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' {
+		start := pos
+		pos++
+		for pos < n {
+			c := s[pos]
+			if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' {
+				pos++
+			} else {
+				break
 			}
 		}
+		return s[start:pos], pos, true
 	}
-	return false
+	return s[pos : pos+1], pos + 1, true
+}
+
+// touchesSQLTable 判断小写 SQL 写语句是否实际作用于指定表（词法级边界匹配：兼容换行多空格、UPDATE OR ...、ONLY、schema 前缀及引号/反引号/方括号，避免 siteuserdata 等误伤 siteCache）。
+func touchesSQLTable(lowSQL, table string) bool {
+	pos := 0
+	for {
+		tok, next, ok := nextSQLToken(lowSQL, pos)
+		if !ok {
+			return false
+		}
+		pos = next
+		switch tok {
+		case "into", "update", "from", "table", "truncate":
+			cand, p2, ok2 := nextSQLToken(lowSQL, pos)
+			if !ok2 {
+				return false
+			}
+			if tok == "update" && cand == "or" {
+				// 跳过 SQLite UPDATE OR IGNORE/REPLACE/ABORT/FAIL/ROLLBACK
+				_, pSkip, okSkip := nextSQLToken(lowSQL, p2)
+				if !okSkip {
+					return false
+				}
+				cand, p2, ok2 = nextSQLToken(lowSQL, pSkip)
+				if !ok2 {
+					return false
+				}
+			}
+			if cand == "only" {
+				cand, p2, ok2 = nextSQLToken(lowSQL, p2)
+				if !ok2 {
+					return false
+				}
+			}
+			if tok == "table" && cand == "if" {
+				cand, p2, ok2 = nextSQLToken(lowSQL, p2)
+				if ok2 && cand == "not" {
+					cand, p2, ok2 = nextSQLToken(lowSQL, p2)
+				}
+				if ok2 && cand == "exists" {
+					cand, p2, ok2 = nextSQLToken(lowSQL, p2)
+				}
+				if !ok2 {
+					return false
+				}
+			}
+			// 兼容 schema.table（如 main.site / public."user"）
+			if dot, p3, ok3 := nextSQLToken(lowSQL, p2); ok3 && dot == "." {
+				if sub, p4, ok4 := nextSQLToken(lowSQL, p3); ok4 {
+					cand = sub
+					p2 = p4
+				}
+			}
+			if cand == table {
+				return true
+			}
+			pos = p2
+		}
+	}
 }
 
 // invalidateSmallTableCaches 根据写 SQL 涉及的目标表自动失效对应小表内存快照，保证裸 SQL 与仓储接口 100% 写穿一致性。

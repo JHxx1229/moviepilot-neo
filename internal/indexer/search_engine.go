@@ -295,6 +295,10 @@ func (e *SearchEngine) Search(ctx context.Context, req SearchRequest, emit func(
 	var (
 		mu             sync.Mutex
 		emitMu         sync.Mutex
+		emitQueue      []SearchSSEEvent
+		emitCond       = sync.NewCond(&emitMu)
+		emitDone       bool
+		emitWG         sync.WaitGroup
 		dedupSeen      = make(map[string]struct{})
 		allItems       []SearchResultItem
 		pendingBuf     []SearchResultItem
@@ -311,10 +315,40 @@ func (e *SearchEngine) Search(ctx context.Context, req SearchRequest, emit func(
 		siteSummaries  []string
 	)
 
-	safeEmit := func(ev SearchSSEEvent) {
+	// 专用 FIFO 发射协程：在 mu 临界区内把事件 O(1) 压入内存队列，由单协程锁外顺序写入网络 SSE，
+	// 既彻底消除慢客户端阻塞 worker/mu，又严格保证 append 批次顺序与 allItems / replace Order[] 索引 100% 对齐、progress 单调递增。
+	enqueueEmit := func(ev SearchSSEEvent) {
 		emitMu.Lock()
-		emit(ev)
+		emitQueue = append(emitQueue, ev)
 		emitMu.Unlock()
+		emitCond.Signal()
+	}
+	emitWG.Add(1)
+	go func() {
+		defer emitWG.Done()
+		for {
+			emitMu.Lock()
+			for len(emitQueue) == 0 && !emitDone {
+				emitCond.Wait()
+			}
+			if len(emitQueue) == 0 && emitDone {
+				emitMu.Unlock()
+				return
+			}
+			batch := emitQueue
+			emitQueue = nil
+			emitMu.Unlock()
+			for _, ev := range batch {
+				emit(ev)
+			}
+		}
+	}()
+	finishEmit := func() {
+		emitMu.Lock()
+		emitDone = true
+		emitMu.Unlock()
+		emitCond.Signal()
+		emitWG.Wait()
 	}
 
 	takeFlushEventLocked := func(force bool) *SearchSSEEvent {
@@ -361,7 +395,7 @@ func (e *SearchEngine) Search(ctx context.Context, req SearchRequest, emit func(
 		return out
 	}
 
-	safeEmit(SearchSSEEvent{
+	enqueueEmit(SearchSSEEvent{
 		Event:      SSEEventProgress,
 		Progress:   0,
 		Text:       "开始多站并发搜索...",
@@ -381,7 +415,7 @@ func (e *SearchEngine) Search(ctx context.Context, req SearchRequest, emit func(
 		}
 	}
 
-	// 定时 1s 刷盘协程，保证低速站点也有平滑 SSE 输出（锁外发送网络帧，绝不阻塞搜索 worker）
+	// 定时 1s 刷盘协程，保证低速站点也有平滑 SSE 输出（锁内 O(1) 入队，锁外单协程保序刷网络）
 	stopFlush := make(chan struct{})
 	var flushWG sync.WaitGroup
 	flushWG.Add(1)
@@ -397,11 +431,10 @@ func (e *SearchEngine) Search(ctx context.Context, req SearchRequest, emit func(
 				return
 			case <-ticker.C:
 				mu.Lock()
-				ev := takeFlushEventLocked(true)
-				mu.Unlock()
-				if ev != nil {
-					safeEmit(*ev)
+				if ev := takeFlushEventLocked(true); ev != nil {
+					enqueueEmit(*ev)
 				}
+				mu.Unlock()
 			}
 		}
 	}()
@@ -469,7 +502,9 @@ func (e *SearchEngine) Search(ctx context.Context, req SearchRequest, emit func(
 				allItems = append(allItems, it)
 				pendingBuf = append(pendingBuf, it)
 			}
-			appendEv := takeFlushEventLocked(false)
+			if appendEv := takeFlushEventLocked(false); appendEv != nil {
+				enqueueEmit(*appendEv)
+			}
 			doneSites++
 			if idx, ok := siteProgressIdx[strings.ToLower(strings.TrimSpace(st.Def.Domain))]; ok {
 				stStatus := "done"
@@ -480,7 +515,7 @@ func (e *SearchEngine) Search(ctx context.Context, req SearchRequest, emit func(
 				siteProgress[idx].Count = len(outcome.items)
 			}
 			pct := int(float64(doneSites) / float64(totalSites) * 95.0)
-			progressEv := SearchSSEEvent{
+			enqueueEmit(SearchSSEEvent{
 				Event:      SSEEventProgress,
 				Progress:   pct,
 				Site:       st.Def.Domain,
@@ -488,13 +523,8 @@ func (e *SearchEngine) Search(ctx context.Context, req SearchRequest, emit func(
 				Total:      len(allItems),
 				TotalSites: len(siteProgress),
 				Sites:      snapshotSites(),
-			}
+			})
 			mu.Unlock()
-
-			if appendEv != nil {
-				safeEmit(*appendEv)
-			}
-			safeEmit(progressEv)
 		}(site)
 	}
 
@@ -503,13 +533,12 @@ func (e *SearchEngine) Search(ctx context.Context, req SearchRequest, emit func(
 	flushWG.Wait()
 
 	mu.Lock()
-	tailAppendEv := takeFlushEventLocked(true)
+	if tailAppendEv := takeFlushEventLocked(true); tailAppendEv != nil {
+		enqueueEmit(*tailAppendEv)
+	}
 	finalItems := make([]SearchResultItem, len(allItems))
 	copy(finalItems, allItems)
 	mu.Unlock()
-	if tailAppendEv != nil {
-		safeEmit(*tailAppendEv)
-	}
 
 	// 单站无关键词浏览时保留站点首页原始最新顺序；常规搜索按 L1-L3 EncodedPriority 降序、做种数降序、站点优先级升序重排
 	// 仅下发排序索引数组 Order 给前端重排已 append 的条目，彻底消除 SSE 双倍全量序列化
@@ -537,18 +566,19 @@ func (e *SearchEngine) Search(ctx context.Context, req SearchRequest, emit func(
 		finalItems = sorted
 	}
 
-	safeEmit(SearchSSEEvent{
+	enqueueEmit(SearchSSEEvent{
 		Event:    SSEEventReplace,
 		Progress: 99,
 		Order:    order,
 		Total:    len(finalItems),
 	})
-	safeEmit(SearchSSEEvent{
+	enqueueEmit(SearchSSEEvent{
 		Event:    SSEEventDone,
 		Progress: 100,
 		Total:    len(finalItems),
 		Text:     "搜索完成",
 	})
+	finishEmit()
 
 	if e.logger != nil {
 		elapsedMs := time.Since(startAt).Milliseconds()
@@ -659,7 +689,7 @@ kwLoop:
 				out.authFailed = res.AuthFailed
 				reason := classifySiteSearchError(err, res.AuthFailed)
 				if e.sentinel != nil {
-					e.sentinel.RecordFailure(siteCtx, site.Def.Domain, err.Error(), res.AuthFailed)
+					e.sentinel.RecordFailure(context.WithoutCancel(ctx), site.Def.Domain, err.Error(), res.AuthFailed)
 				}
 				if e.logger != nil {
 					e.logger.WarnContext(ctx, fmt.Sprintf("站点[%s]搜索异常：%s", siteName, reason),

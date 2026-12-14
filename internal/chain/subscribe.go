@@ -472,6 +472,7 @@ type SubscribeChain struct {
 	rssMissOrder []rssMissKey
 	rssMissMap   map[rssMissKey]int64 // expiry unix seconds（无堆指针，降低 GC 扫描负担）
 	rssSubSig    map[int64]string
+	rssSubGen    map[int64]uint64
 
 	rawURLMu    sync.Mutex
 	rawURLs     map[string]rawCandidateURL
@@ -501,6 +502,7 @@ func NewSubscribeChain(deps SubscribeChainDeps) *SubscribeChain {
 		rssSeenMap:     make(map[rssSeenKey]time.Time),
 		rssMissMap:     make(map[rssMissKey]int64),
 		rssSubSig:      make(map[int64]string),
+		rssSubGen:      make(map[int64]uint64),
 		rawURLs:        make(map[string]rawCandidateURL),
 		aliasCache:     make(map[string]cachedMediaAliases),
 		inFlightSearch: make(map[int64]chan struct{}),
@@ -1781,13 +1783,20 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 	// 本轮截断副标题按需详情页回查配额与去重缓存（最多回查 8 个已过基础过滤的模糊候选，防止批量触发站点限流）
 	detailSubRefetched := make(map[string]string)
 	detailSubFetchCount := 0
-	// 本轮 (versionID, ep) 已入库真实 MediaInfo 基线缓存，消除 V×C×E 重复 SQLite 查询 + Zstd 解压 + L1-L3 重评
+	// 本轮 (versionID, profileName, ep) 已入库真实 MediaInfo 基线缓存，消除 V×C×E 重复 SQLite 查询 + Zstd 解压 + L1-L3 重评
 	type baselineCacheKey struct {
-		versionID string
-		ep        int
+		versionID   string
+		profileName string
+		ep          int
 	}
 	baselineCache := make(map[baselineCacheKey]int)
+	var (
+		roundDelta      searchRoundOutcomeDelta
+		abortedDeleted  bool
+		abortedInactive bool
+	)
 
+versionLoop:
 	for _, vp := range versionPlans {
 		effSub := vp.EffectiveSub
 		var qualified []evaluatedCand
@@ -1893,9 +1902,19 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 
 			// 4.5 截断副标题按需详情回查（解决彩虹岛等站点 torrents.php 列表页服务端硬截断 `..` 丢失 `| 第18集 |`）：
 			// 仅对已通过 L1-L3 过滤、未抽出明确集号且副标题末尾带截断省略号的剧集候选按需补抓详情页完整副标题并重新解析。
+			// 消耗详情页抓取配额前先做一次同作品身份消歧，避免异作品消耗 8 次详情页抓取配额。
+			disambigChecked := false
 			if effSub.Type == domain.MediaTypeTV && c.deps.DetailSubtitleFetcher != nil &&
 				parsed != nil && parsed.BeginEpisode == nil && len(parsed.EpisodeList) == 0 && parsed.TotalEpisode == 0 &&
 				indexer.LooksTruncatedSubtitle(cand.Torrent.Description) && strings.TrimSpace(cand.Torrent.PageURL) != "" {
+				if okSame, rejectMsg := c.verifyCandidateSameWorkWithBudget(ctx, effSub, cand.Torrent, parsed, extraTitleAliases, disambigCache, &disambigMissRemaining); !okSame {
+					rec.Outcome = "rejected_l1"
+					rec.Reason = rejectMsg
+					recordCandOutcome(pc.idx, rec.Outcome)
+					round.Candidates = append(round.Candidates, rec)
+					continue
+				}
+				disambigChecked = true
 				pageKey := strings.TrimSpace(cand.Torrent.PageURL)
 				fullSub, cached := detailSubRefetched[pageKey]
 				if !cached && detailSubFetchCount < 8 {
@@ -1911,6 +1930,7 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 					if c.deps.Recognizer != nil {
 						if reparsed := c.parseCandidate(ctx, cand.Torrent, effSub); reparsed != nil {
 							parsed = c.normalizeSelfTitleVariant(ctx, effSub, cand.Torrent, reparsed, extraTitleAliases)
+							disambigChecked = false
 							if okSub2, rejectMsg2 := matchSubscribeFilters(effSub, cand.Torrent, parsed); !okSub2 {
 								rec.Outcome = "rejected_l1"
 								rec.Reason = rejectMsg2
@@ -2004,13 +2024,13 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 					continue
 				}
 
-				// 6b. 已入库集：未开洗版跳过；开启洗版则采用升级 1 真实 MediaInfo 基线比对（同轮缓存 (versionID, ep)）
+				// 6b. 已入库集：未开洗版跳过；开启洗版则采用升级 1 真实 MediaInfo 基线比对（同轮缓存 (versionID, profileName, ep)）
 				if !vp.BestVersion && sub.State != SubscribeStateHold && !vp.HoldForBest {
 					rejectOutcome = "rejected_existing"
 					rejectReason = fmt.Sprintf("第 %d 集已入库且未开启洗版", ep)
 					continue
 				}
-				bKey := baselineCacheKey{versionID: vp.VersionID, ep: ep}
+				bKey := baselineCacheKey{versionID: vp.VersionID, profileName: vp.ProfileName, ep: ep}
 				existingEncoded, cachedBase := baselineCache[bKey]
 				if !cachedBase {
 					existingEncoded, _, _ = c.EvaluateExistingMediaBaselineForVersion(ctx, sub, vp.VersionID, vp.ProfileName, ep)
@@ -2038,12 +2058,14 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 			}
 
 			// 6.5 二次识别同作品身份消歧后置于 L1-L3 与缺集/洗版判断之后，仅对真正准备下单的模糊候选按配额核对真实作品身份
-			if okSame, rejectMsg := c.verifyCandidateSameWorkWithBudget(ctx, effSub, cand.Torrent, parsed, extraTitleAliases, disambigCache, &disambigMissRemaining); !okSame {
-				rec.Outcome = "rejected_l1"
-				rec.Reason = rejectMsg
-				recordCandOutcome(pc.idx, rec.Outcome)
-				round.Candidates = append(round.Candidates, rec)
-				continue
+			if !disambigChecked {
+				if okSame, rejectMsg := c.verifyCandidateSameWorkWithBudget(ctx, effSub, cand.Torrent, parsed, extraTitleAliases, disambigCache, &disambigMissRemaining); !okSame {
+					rec.Outcome = "rejected_l1"
+					rec.Reason = rejectMsg
+					recordCandOutcome(pc.idx, rec.Outcome)
+					round.Candidates = append(round.Candidates, rec)
+					continue
+				}
 			}
 
 			qualified = append(qualified, evaluatedCand{
@@ -2193,9 +2215,60 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 			}
 		}
 
+		// 推送前实时复核订阅最新状态：无锁网络检索期间若订阅已被删除/归档/暂停/待定，严禁推送下载或写入孤儿租约；
+		// 若某集已在搜索期间并发入库，非洗版候选直接跳过防重复下载。
+		var latestCompletedSet map[int]bool
+		if len(selected) > 0 && c.deps.Repo != nil {
+			if latest, lerr := c.getSubscribeLite(ctx, sub.ID); lerr == nil {
+				if latest == nil {
+					abortedDeleted = true
+					round.SkipReason = "订阅搜索期间已被删除或归档"
+					break versionLoop
+				}
+				if latest.State == SubscribeStatePaused || latest.State == SubscribeStatePending {
+					abortedInactive = true
+					round.SkipReason = "订阅处于暂停或待定态"
+					break versionLoop
+				}
+				var compEps []int
+				if vp.MultiVersion {
+					if lvp, ok := latest.VersionProgress[vp.VersionID]; ok {
+						compEps = lvp.CompletedEpisodes
+					}
+				} else {
+					compEps = latest.CompletedEpisodes
+				}
+				if len(compEps) > 0 {
+					latestCompletedSet = make(map[int]bool, len(compEps))
+					for _, ep := range compEps {
+						latestCompletedSet[ep] = true
+					}
+				}
+			}
+		}
+
 		roundDispatchedHashes := make(map[string]bool)
 		// 推送下载 + 建立在途占坑锁 + 抢占取消旧在途 + 压制者@官组自动回填
 		for _, sel := range selected {
+			if !sel.isUpgrade && len(latestCompletedSet) > 0 && len(sel.episodes) > 0 {
+				allCompletedNow := true
+				for _, ep := range sel.episodes {
+					if !latestCompletedSet[ep] {
+						allCompletedNow = false
+						break
+					}
+				}
+				if allCompletedNow {
+					covRec := buildCandidateDecisionRecord(
+						sel.candidateID, vp, sel.item.Torrent, sel.episodes, sel.isSeasonPack,
+						"rejected_existing", "搜索期间该集已并发入库，跳过重复推送", sel.decision, sel.existingEncoded,
+					)
+					recordCandOutcome(sel.candIdx, covRec.Outcome)
+					round.Candidates = append(round.Candidates, covRec)
+					continue
+				}
+			}
+
 			destKey := sel.fingerprint + "|" + strings.TrimSpace(vp.Downloader) + "|" + strings.TrimSpace(vp.SavePath)
 			if dispatchedDest[destKey] {
 				dupRec := buildCandidateDecisionRecord(
@@ -2355,30 +2428,44 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 						if c.deps.DefaultSiteIDs != nil {
 							rssSites = c.deps.DefaultSiteIDs(ctx)
 						}
-						if updatedFields := BackfillSubscribeFromDownload(sub, sel.item.Torrent, sel.parsed, fields, rssSites); len(updatedFields) > 0 && c.deps.Logger != nil {
-							c.deps.Logger.InfoContext(ctx, "订阅已根据下载资源自动回填",
-								"sub_id", sub.ID,
-								"name", sub.Name,
-								"fields", strings.Join(updatedFields, ","),
-							)
+						if updatedFields := BackfillSubscribeFromDownload(sub, sel.item.Torrent, sel.parsed, fields, rssSites); len(updatedFields) > 0 {
+							roundDelta.didBackfill = true
+							if c.deps.Logger != nil {
+								c.deps.Logger.InfoContext(ctx, "订阅已根据下载资源自动回填",
+									"sub_id", sub.ID,
+									"name", sub.Name,
+									"fields", strings.Join(updatedFields, ","),
+								)
+							}
 						}
 					}
 				} else if sub.BackfillOnFirstDL {
 					BackfillSubscribeFromParsed(sub, sel.parsed)
+					roundDelta.didBackfill = true
 				}
 			}
 
-			// 记录下载优先级状态
+			// 仅记录本轮实际推送的优先级增量 delta，写回 Rebase 时严禁用搜索前旧快照复活被清空/降级的历史优先级
 			if sub.EpisodePriority == nil {
 				sub.EpisodePriority = make(map[string]int)
 			}
+			if roundDelta.epPriority == nil {
+				roundDelta.epPriority = make(map[string]int)
+			}
 			for _, ep := range sel.episodes {
-				if sel.decision.EncodedPriority > sub.EpisodePriority[strconv.Itoa(ep)] {
-					sub.EpisodePriority[strconv.Itoa(ep)] = sel.decision.EncodedPriority
+				epKey := strconv.Itoa(ep)
+				if sel.decision.EncodedPriority > sub.EpisodePriority[epKey] {
+					sub.EpisodePriority[epKey] = sel.decision.EncodedPriority
+				}
+				if sel.decision.EncodedPriority > roundDelta.epPriority[epKey] {
+					roundDelta.epPriority[epKey] = sel.decision.EncodedPriority
 				}
 			}
 			if sel.decision.EncodedPriority > sub.CurrentPriority {
 				sub.CurrentPriority = sel.decision.EncodedPriority
+			}
+			if sel.decision.EncodedPriority > roundDelta.maxPriority {
+				roundDelta.maxPriority = sel.decision.EncodedPriority
 			}
 			if vp.MultiVersion {
 				if sub.VersionProgress == nil {
@@ -2388,13 +2475,29 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 				if prog.EpisodePriority == nil {
 					prog.EpisodePriority = make(map[string]int)
 				}
+				if roundDelta.verEpPriority == nil {
+					roundDelta.verEpPriority = make(map[string]map[string]int)
+				}
+				if roundDelta.verEpPriority[vp.VersionID] == nil {
+					roundDelta.verEpPriority[vp.VersionID] = make(map[string]int)
+				}
+				if roundDelta.verMaxPriority == nil {
+					roundDelta.verMaxPriority = make(map[string]int)
+				}
 				for _, ep := range sel.episodes {
-					if sel.decision.EncodedPriority > prog.EpisodePriority[strconv.Itoa(ep)] {
-						prog.EpisodePriority[strconv.Itoa(ep)] = sel.decision.EncodedPriority
+					epKey := strconv.Itoa(ep)
+					if sel.decision.EncodedPriority > prog.EpisodePriority[epKey] {
+						prog.EpisodePriority[epKey] = sel.decision.EncodedPriority
+					}
+					if sel.decision.EncodedPriority > roundDelta.verEpPriority[vp.VersionID][epKey] {
+						roundDelta.verEpPriority[vp.VersionID][epKey] = sel.decision.EncodedPriority
 					}
 				}
 				if sel.decision.EncodedPriority > prog.CurrentPriority {
 					prog.CurrentPriority = sel.decision.EncodedPriority
+				}
+				if sel.decision.EncodedPriority > roundDelta.verMaxPriority[vp.VersionID] {
+					roundDelta.verMaxPriority[vp.VersionID] = sel.decision.EncodedPriority
 				}
 				sub.VersionProgress[vp.VersionID] = prog
 			}
@@ -2617,12 +2720,15 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 	// 持久化决策追踪卡（先裁剪至上限再脱敏，避免对将被丢弃的候选做冗余 url.Parse；短持 SubLock 合并写回）
 	round.Candidates = trimRoundCandidates(round.Candidates, MaxDecisionCandidatesPerRound)
 	sanitizedRound := SanitizeDecisionRound(round)
+	if abortedDeleted || abortedInactive {
+		return sanitizedRound, nil
+	}
 	unlockSave, lerr := c.deps.SubLock.Acquire(ctx, subID)
 	if lerr != nil {
 		return sanitizedRound, lerr
 	}
 	defer unlockSave()
-	if err := c.rebaseSearchOutcomeAndSaveLocked(ctx, sub, initSnap, initSitesEmpty, sanitizedRound); err != nil {
+	if err := c.rebaseSearchOutcomeAndSaveLocked(ctx, sub, initSnap, initSitesEmpty, roundDelta, sanitizedRound); err != nil {
 		return sanitizedRound, err
 	}
 	return sanitizedRound, nil
@@ -2753,13 +2859,17 @@ func (c *SubscribeChain) ForceApproveCandidate(ctx context.Context, subID int64,
 }
 
 // InvalidateRSSSeenForSubscribe 清除指定订阅 ID 关联的全部 RSS 已处理与未命中指纹缓存，
-// 确保订阅从暂停恢复或修改过滤规则后可立即重新评估 RSS 候选条目。
+// 并递增订阅代际号 rssSubGen，防止并发在途的旧 RSS 扫描批次把陈旧结果回写毒化新规则缓存。
 func (c *SubscribeChain) InvalidateRSSSeenForSubscribe(subID int64) int {
 	if c == nil || subID <= 0 {
 		return 0
 	}
 	c.rssMu.Lock()
 	defer c.rssMu.Unlock()
+	if c.rssSubGen == nil {
+		c.rssSubGen = make(map[int64]uint64)
+	}
+	c.rssSubGen[subID]++
 	removed := c.clearRSSCacheForSubscribeLocked(subID)
 	delete(c.rssSubSig, subID)
 	return removed
@@ -2805,13 +2915,23 @@ func subscribeRSSRuleSignature(sub *SubscribeRecord) string {
 	return subscribeRSSRuleSignatureWithAliases(sub, nil)
 }
 
+func writeBoolByte(b *strings.Builder, v bool) {
+	if v {
+		b.WriteByte('1')
+	} else {
+		b.WriteByte('0')
+	}
+}
+
 func subscribeRSSRuleSignatureWithAliases(sub *SubscribeRecord, aliases []string) string {
 	if sub == nil {
 		return ""
 	}
 	var b strings.Builder
-	b.Grow(256)
+	b.Grow(384)
 	b.WriteString(strings.TrimSpace(sub.State))
+	b.WriteByte('|')
+	b.WriteString(string(sub.Type))
 	b.WriteByte('|')
 	b.WriteString(strings.TrimSpace(sub.Name))
 	b.WriteByte('|')
@@ -2820,6 +2940,18 @@ func subscribeRSSRuleSignatureWithAliases(sub *SubscribeRecord, aliases []string
 	b.WriteString(strings.TrimSpace(sub.Year))
 	b.WriteByte('|')
 	b.WriteString(strconv.Itoa(sub.Season))
+	b.WriteByte('|')
+	b.WriteString(strconv.Itoa(sub.StartEpisode))
+	b.WriteByte('|')
+	b.WriteString(strconv.Itoa(sub.TotalEpisode))
+	b.WriteByte('|')
+	b.WriteString(strconv.Itoa(sub.LackEpisode))
+	b.WriteByte('|')
+	if sub.EpisodeGroup != nil {
+		b.WriteString(strings.TrimSpace(*sub.EpisodeGroup))
+	}
+	b.WriteByte('|')
+	b.WriteString(strings.TrimSpace(sub.MediaCategory))
 	b.WriteByte('|')
 	b.WriteString(strconv.Itoa(sub.TMDBID))
 	b.WriteByte('|')
@@ -2850,25 +2982,53 @@ func subscribeRSSRuleSignatureWithAliases(sub *SubscribeRecord, aliases []string
 		b.WriteString(strconv.FormatInt(sid, 10))
 	}
 	b.WriteByte('|')
-	if sub.BestVersion {
-		b.WriteByte('1')
-	} else {
-		b.WriteByte('0')
+	writeBoolByte(&b, sub.BestVersion)
+	writeBoolByte(&b, sub.BestVersionFull)
+	writeBoolByte(&b, sub.HoldForBestVersion)
+	writeBoolByte(&b, sub.IncludeVariants)
+	writeBoolByte(&b, sub.SkipLibraryCheck)
+	explicitS0 := false
+	if sub.Note != nil {
+		if v, ok := sub.Note["explicit_season_zero"].(bool); ok && v {
+			explicitS0 = true
+		}
 	}
-	if sub.BestVersionFull {
-		b.WriteByte('1')
-	} else {
-		b.WriteByte('0')
+	writeBoolByte(&b, explicitS0)
+	b.WriteByte('|')
+	b.WriteString(strconv.Itoa(sub.UpgradeMinDelta))
+	b.WriteByte('|')
+	if len(sub.CompletedEpisodes) > 0 {
+		ceps := append([]int(nil), sub.CompletedEpisodes...)
+		sort.Ints(ceps)
+		for i, ep := range ceps {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(strconv.Itoa(ep))
+		}
 	}
-	if sub.IncludeVariants {
-		b.WriteByte('1')
-	} else {
-		b.WriteByte('0')
-	}
-	if sub.SkipLibraryCheck {
-		b.WriteByte('1')
-	} else {
-		b.WriteByte('0')
+	b.WriteByte('|')
+	if len(sub.MissingEpisodes) > 0 {
+		sKeys := make([]string, 0, len(sub.MissingEpisodes))
+		for sk := range sub.MissingEpisodes {
+			sKeys = append(sKeys, sk)
+		}
+		sort.Strings(sKeys)
+		for i, sk := range sKeys {
+			if i > 0 {
+				b.WriteByte(';')
+			}
+			b.WriteString(sk)
+			b.WriteByte('=')
+			meps := append([]int(nil), sub.MissingEpisodes[sk]...)
+			sort.Ints(meps)
+			for j, ep := range meps {
+				if j > 0 {
+					b.WriteByte(',')
+				}
+				b.WriteString(strconv.Itoa(ep))
+			}
+		}
 	}
 	b.WriteByte('|')
 	b.WriteString(strings.Join(sub.IncludeVariantTypes, ","))
@@ -2880,17 +3040,30 @@ func subscribeRSSRuleSignatureWithAliases(sub *SubscribeRecord, aliases []string
 		b.WriteByte(';')
 		b.WriteString(strings.TrimSpace(vr.VersionID))
 		b.WriteByte(':')
-		if vr.IsEnabled() {
-			b.WriteByte('1')
-		} else {
-			b.WriteByte('0')
-		}
+		writeBoolByte(&b, vr.IsEnabled())
+		writeBoolByte(&b, vr.resolvedBestVersion())
+		writeBoolByte(&b, vr.BestVersionFull)
+		writeBoolByte(&b, vr.HoldForBest)
+		b.WriteByte(':')
+		b.WriteString(strconv.Itoa(vr.UpgradeMinDelta))
 		b.WriteByte(':')
 		b.WriteString(strings.Join(vr.resolvedFilterGroups(), ","))
 		b.WriteByte(':')
 		b.WriteString(strings.TrimSpace(vr.Include))
 		b.WriteByte(':')
 		b.WriteString(strings.TrimSpace(vr.Exclude))
+		b.WriteByte(':')
+		b.WriteString(strings.TrimSpace(vr.Quality))
+		b.WriteByte(':')
+		b.WriteString(strings.TrimSpace(vr.Resolution))
+		b.WriteByte(':')
+		b.WriteString(strings.TrimSpace(vr.Effect))
+		b.WriteByte(':')
+		b.WriteString(strings.TrimSpace(vr.ReleaseGroup))
+		b.WriteByte(':')
+		b.WriteString(strings.TrimSpace(vr.Downloader))
+		b.WriteByte(':')
+		b.WriteString(strings.TrimSpace(vr.resolvedSavePath()))
 		b.WriteByte(':')
 		for i, sid := range vr.resolvedSites() {
 			if i > 0 {
@@ -2906,20 +3079,28 @@ func subscribeRSSRuleSignatureWithAliases(sub *SubscribeRecord, aliases []string
 	return b.String()
 }
 
-func (c *SubscribeChain) syncSubscribeRSSSignature(subID int64, sig string) {
+func (c *SubscribeChain) syncSubscribeRSSSignature(subID int64, sig string) uint64 {
 	if subID <= 0 {
-		return
+		return 0
 	}
 	c.rssMu.Lock()
 	defer c.rssMu.Unlock()
 	if c.rssSubSig == nil {
 		c.rssSubSig = make(map[int64]string)
 	}
+	if c.rssSubGen == nil {
+		c.rssSubGen = make(map[int64]uint64)
+	}
 	prev, existed := c.rssSubSig[subID]
 	if existed && prev != sig {
+		c.rssSubGen[subID]++
 		c.clearRSSCacheForSubscribeLocked(subID)
 	}
+	if c.rssSubGen[subID] == 0 {
+		c.rssSubGen[subID] = 1
+	}
 	c.rssSubSig[subID] = sig
+	return c.rssSubGen[subID]
 }
 
 func (c *SubscribeChain) isRSSSeen(subID int64, fp string, now time.Time) bool {
@@ -2938,12 +3119,19 @@ func (c *SubscribeChain) isRSSSeen(subID int64, fp string, now time.Time) bool {
 }
 
 func (c *SubscribeChain) markRSSSeen(subID int64, fps []string, now time.Time) {
+	c.markRSSSeenWithGen(subID, fps, now, 0)
+}
+
+func (c *SubscribeChain) markRSSSeenWithGen(subID int64, fps []string, now time.Time, expectedGen uint64) {
 	if subID <= 0 || len(fps) == 0 {
 		return
 	}
 	exp := now.Add(DefaultRSSSeenTTL)
 	c.rssMu.Lock()
 	defer c.rssMu.Unlock()
+	if expectedGen != 0 && c.rssSubGen[subID] != expectedGen {
+		return
+	}
 	if c.rssSeenMap == nil {
 		c.rssSeenMap = make(map[rssSeenKey]time.Time)
 	}
@@ -2977,6 +3165,10 @@ func (c *SubscribeChain) markRSSSeen(subID int64, fps []string, now time.Time) {
 }
 
 func (c *SubscribeChain) markRSSMiss(subID int64, fpHashes [][20]byte, now time.Time) {
+	c.markRSSMissWithGen(subID, fpHashes, now, 0)
+}
+
+func (c *SubscribeChain) markRSSMissWithGen(subID int64, fpHashes [][20]byte, now time.Time, expectedGen uint64) {
 	if subID <= 0 || len(fpHashes) == 0 {
 		return
 	}
@@ -2984,6 +3176,9 @@ func (c *SubscribeChain) markRSSMiss(subID int64, fpHashes [][20]byte, now time.
 	expUnix := now.Add(DefaultRSSSeenTTL).Unix()
 	c.rssMu.Lock()
 	defer c.rssMu.Unlock()
+	if expectedGen != 0 && c.rssSubGen[subID] != expectedGen {
+		return
+	}
 	if c.rssMissMap == nil {
 		c.rssMissMap = make(map[rssMissKey]int64)
 	}
@@ -3137,8 +3332,8 @@ func (c *SubscribeChain) ProcessRSSBatchWithSubs(ctx context.Context, torrents [
 			continue
 		}
 		subAliases := c.collectSubscribeRSSAliases(ctx, sub)
-		// 同步订阅状态、规则、名称与别名签名：任意字段变化自动失效该订阅的 seen 与 miss 缓存
-		c.syncSubscribeRSSSignature(sub.ID, subscribeRSSRuleSignatureWithAliases(sub, subAliases))
+		// 同步订阅状态、规则、名称与别名签名并捕获代际号：任意字段变化或并发失效自动丢弃过期缓存回写
+		subGen := c.syncSubscribeRSSSignature(sub.ID, subscribeRSSRuleSignatureWithAliases(sub, subAliases))
 		subCtx := buildRSSSubMatchCtx(sub, subAliases)
 		skipMask := c.rssBatchSkipMask(sub.ID, entries, now)
 
@@ -3216,7 +3411,7 @@ func (c *SubscribeChain) ProcessRSSBatchWithSubs(ctx context.Context, torrents [
 			}
 		}
 		if len(missedHashes) > 0 {
-			c.markRSSMiss(sub.ID, missedHashes, now)
+			c.markRSSMissWithGen(sub.ID, missedHashes, now, subGen)
 		}
 		if len(matching) == 0 {
 			continue
@@ -3228,8 +3423,8 @@ func (c *SubscribeChain) ProcessRSSBatchWithSubs(ctx context.Context, torrents [
 			continue
 		}
 		matchedDownloads += round.SelectedCount
-		// 订阅并发切换至暂停/待定态跳过时不写入 seen，等待恢复后重评
-		if round.SkipReason == "订阅处于暂停或待定态" {
+		// 订阅并发切换至暂停/待定/已删归档跳过时不写入 seen，等待恢复后重评
+		if round.SkipReason == "订阅处于暂停或待定态" || round.SkipReason == "订阅搜索期间已被删除或归档" {
 			continue
 		}
 		// 仅将推送成功或确定性业务跳过的条目写入该订阅的 seen；临时下载器推送失败的条目绝不写入 seen
@@ -3240,7 +3435,7 @@ func (c *SubscribeChain) ProcessRSSBatchWithSubs(ctx context.Context, torrents [
 			}
 			settledFPs = append(settledFPs, fp)
 		}
-		c.markRSSSeen(sub.ID, settledFPs, now)
+		c.markRSSSeenWithGen(sub.ID, settledFPs, now, subGen)
 	}
 	if c.deps.Logger != nil {
 		if matchedDownloads > 0 {
@@ -4267,45 +4462,52 @@ func (c *SubscribeChain) rebaseAndSaveWithSnapshotLocked(
 	initSnap subscribeUserSnapshot,
 	appendedRound *DecisionRoundSummary,
 ) error {
+	latest, err := c.deps.Repo.GetSubscribe(ctx, sub.ID)
+	if err != nil {
+		// 严禁在读失败时用 Lite/部分快照继续 SaveSubscribe，否则会清空已持久化的 decision_summary 历史
+		return err
+	}
+	if latest == nil {
+		// 订阅已被删除或归档，不再回写复活
+		return nil
+	}
 	hadLatestHistory := false
-	if latest, err := c.deps.Repo.GetSubscribe(ctx, sub.ID); err == nil && latest != nil {
-		applyUserSnapshotRebase(sub, latest, initSnap)
+	applyUserSnapshotRebase(sub, latest, initSnap)
 
-		// 关键并发保护：保留 latest.DecisionSummary 中由外部并发写入的历史轮次（落盘时已脱敏，无需重复脱敏全部历史），仅脱敏新合入轮次
-		if latest.DecisionSummary != nil && len(latest.DecisionSummary.Rounds) > 0 {
-			hadLatestHistory = true
-			ensureDecisionHistory(sub)
-			merged := make([]DecisionRoundSummary, 0, len(latest.DecisionSummary.Rounds)+1)
-			seen := make(map[string]bool, len(latest.DecisionSummary.Rounds)+len(sub.DecisionSummary.Rounds))
-			for _, r := range latest.DecisionSummary.Rounds {
-				if r.RoundID != "" {
-					seen[r.RoundID] = true
-				}
-				merged = append(merged, r)
+	// 关键并发保护：保留 latest.DecisionSummary 中由外部并发写入的历史轮次（落盘时已脱敏，无需重复脱敏全部历史），仅脱敏新合入轮次
+	if latest.DecisionSummary != nil && len(latest.DecisionSummary.Rounds) > 0 {
+		hadLatestHistory = true
+		ensureDecisionHistory(sub)
+		merged := make([]DecisionRoundSummary, 0, len(latest.DecisionSummary.Rounds)+1)
+		seen := make(map[string]bool, len(latest.DecisionSummary.Rounds)+len(sub.DecisionSummary.Rounds))
+		for _, r := range latest.DecisionSummary.Rounds {
+			if r.RoundID != "" {
+				seen[r.RoundID] = true
 			}
-			for _, r := range sub.DecisionSummary.Rounds {
-				if r.RoundID != "" && seen[r.RoundID] {
-					continue
-				}
-				if r.RoundID != "" {
-					seen[r.RoundID] = true
-				}
-				cp := r
-				cp.Candidates = trimRoundCandidates(cp.Candidates, MaxDecisionCandidatesPerRound)
-				merged = append(merged, *SanitizeDecisionRound(&cp))
+			merged = append(merged, r)
+		}
+		for _, r := range sub.DecisionSummary.Rounds {
+			if r.RoundID != "" && seen[r.RoundID] {
+				continue
 			}
-			if appendedRound != nil && appendedRound.RoundID != "" && !seen[appendedRound.RoundID] {
-				cp := *appendedRound
-				cp.Candidates = trimRoundCandidates(cp.Candidates, MaxDecisionCandidatesPerRound)
-				merged = append(merged, *SanitizeDecisionRound(&cp))
+			if r.RoundID != "" {
+				seen[r.RoundID] = true
 			}
-			if len(merged) > MaxDecisionRounds {
-				merged = merged[len(merged)-MaxDecisionRounds:]
-			}
-			sub.DecisionSummary.Rounds = merged
-			if latest.DecisionSummary.HoldMode && sub.State == SubscribeStateHold {
-				sub.DecisionSummary.HoldMode = true
-			}
+			cp := r
+			cp.Candidates = trimRoundCandidates(cp.Candidates, MaxDecisionCandidatesPerRound)
+			merged = append(merged, *SanitizeDecisionRound(&cp))
+		}
+		if appendedRound != nil && appendedRound.RoundID != "" && !seen[appendedRound.RoundID] {
+			cp := *appendedRound
+			cp.Candidates = trimRoundCandidates(cp.Candidates, MaxDecisionCandidatesPerRound)
+			merged = append(merged, *SanitizeDecisionRound(&cp))
+		}
+		if len(merged) > MaxDecisionRounds {
+			merged = merged[len(merged)-MaxDecisionRounds:]
+		}
+		sub.DecisionSummary.Rounds = merged
+		if latest.DecisionSummary.HoldMode && sub.State == SubscribeStateHold {
+			sub.DecisionSummary.HoldMode = true
 		}
 	}
 	cleanEmptyMissingSeasonKeys(sub)
@@ -4316,14 +4518,23 @@ func (c *SubscribeChain) rebaseAndSaveWithSnapshotLocked(
 	return c.deps.Repo.SaveSubscribe(ctx, sub)
 }
 
+type searchRoundOutcomeDelta struct {
+	epPriority     map[string]int
+	maxPriority    int
+	verEpPriority  map[string]map[string]int
+	verMaxPriority map[string]int
+	didBackfill    bool
+}
+
 // rebaseSearchOutcomeAndSaveLocked 面向无锁网络搜索阶段的写前 Rebase：
-// 以数据库最新行 latest 为基座（天然完整保留搜索期间的并发 PUT 用户编辑与 EventBus 入库回消结果），
-// 仅叠加本轮搜索自身产生的增量（N->R 状态推进、自动回填字段、单调递增优先级与本轮决策记录）。
+// 以数据库最新行 latest 为基座（天然完整保留搜索期间的并发 PUT 用户编辑、重置进度与 EventBus 入库/失败校正结果），
+// 仅叠加本轮搜索自身产生的增量（N->R 状态推进、本轮自动回填字段、本轮实际推送产生的优先级增量与本轮决策记录）。
 func (c *SubscribeChain) rebaseSearchOutcomeAndSaveLocked(
 	ctx context.Context,
 	sub *SubscribeRecord,
 	initSnap subscribeUserSnapshot,
 	initSitesEmpty bool,
+	delta searchRoundOutcomeDelta,
 	appendedRound *DecisionRoundSummary,
 ) error {
 	latest, err := c.deps.Repo.GetSubscribe(ctx, sub.ID)
@@ -4346,22 +4557,28 @@ func (c *SubscribeChain) rebaseSearchOutcomeAndSaveLocked(
 		latest.IMDBID = sub.IMDBID
 	}
 	// 3. 首下自动回填字段：仅当本轮发生回填且用户期间未并发修改该字段时生效
+	appliedBackfill := false
 	if sub.Quality != initSnap.Quality && latest.Quality == initSnap.Quality {
 		latest.Quality = sub.Quality
+		appliedBackfill = true
 	}
 	if sub.Resolution != initSnap.Resolution && latest.Resolution == initSnap.Resolution {
 		latest.Resolution = sub.Resolution
+		appliedBackfill = true
 	}
 	if sub.Effect != initSnap.Effect && latest.Effect == initSnap.Effect {
 		latest.Effect = sub.Effect
+		appliedBackfill = true
 	}
 	if sub.Include != initSnap.Include && latest.Include == initSnap.Include {
 		latest.Include = sub.Include
+		appliedBackfill = true
 	}
 	if initSitesEmpty && len(sub.Sites) > 0 && len(latest.Sites) == 0 {
 		latest.Sites = append([]int64(nil), sub.Sites...)
+		appliedBackfill = true
 	}
-	if sub.Note != nil {
+	if delta.didBackfill && appliedBackfill && sub.Note != nil {
 		if bf, ok := sub.Note["backfill_fields"]; ok {
 			if latest.Note == nil {
 				latest.Note = make(map[string]any)
@@ -4369,40 +4586,48 @@ func (c *SubscribeChain) rebaseSearchOutcomeAndSaveLocked(
 			latest.Note["backfill_fields"] = bf
 		}
 	}
-	// 4. 单调优先级合并（不覆盖并发入库回消的 CompletedEpisodes / MissingEpisodes / ExistingRelPaths / LackEpisode）
-	if len(sub.EpisodePriority) > 0 {
+	// 4. 仅合并本轮实际推送产生的优先级增量（绝不拿搜索前 T=0 快照覆盖并发失败删除、用户重置进度或真实 MediaInfo 降级校正）
+	if len(delta.epPriority) > 0 {
 		if latest.EpisodePriority == nil {
-			latest.EpisodePriority = make(map[string]int, len(sub.EpisodePriority))
+			latest.EpisodePriority = make(map[string]int, len(delta.epPriority))
 		}
-		for epKey, pri := range sub.EpisodePriority {
+		for epKey, pri := range delta.epPriority {
 			if pri > latest.EpisodePriority[epKey] {
 				latest.EpisodePriority[epKey] = pri
 			}
 		}
 	}
-	if sub.CurrentPriority > latest.CurrentPriority {
-		latest.CurrentPriority = sub.CurrentPriority
+	if delta.maxPriority > latest.CurrentPriority {
+		latest.CurrentPriority = delta.maxPriority
 	}
-	if len(sub.VersionProgress) > 0 {
+	if len(delta.verEpPriority) > 0 || len(delta.verMaxPriority) > 0 {
 		if latest.VersionProgress == nil {
-			latest.VersionProgress = make(map[string]VersionProgress, len(sub.VersionProgress))
+			latest.VersionProgress = make(map[string]VersionProgress, len(delta.verEpPriority))
 		}
-		for vid, subVP := range sub.VersionProgress {
+		for vid, epMap := range delta.verEpPriority {
 			lVP := latest.VersionProgress[vid]
-			if len(subVP.EpisodePriority) > 0 {
-				if lVP.EpisodePriority == nil {
-					lVP.EpisodePriority = make(map[string]int, len(subVP.EpisodePriority))
-				}
-				for epKey, pri := range subVP.EpisodePriority {
-					if pri > lVP.EpisodePriority[epKey] {
-						lVP.EpisodePriority[epKey] = pri
-					}
+			if lVP.EpisodePriority == nil {
+				lVP.EpisodePriority = make(map[string]int, len(epMap))
+			}
+			for epKey, pri := range epMap {
+				if pri > lVP.EpisodePriority[epKey] {
+					lVP.EpisodePriority[epKey] = pri
 				}
 			}
-			if subVP.CurrentPriority > lVP.CurrentPriority {
-				lVP.CurrentPriority = subVP.CurrentPriority
+			if maxP := delta.verMaxPriority[vid]; maxP > lVP.CurrentPriority {
+				lVP.CurrentPriority = maxP
 			}
 			latest.VersionProgress[vid] = lVP
+		}
+		for vid, maxP := range delta.verMaxPriority {
+			if _, already := delta.verEpPriority[vid]; already {
+				continue
+			}
+			lVP := latest.VersionProgress[vid]
+			if maxP > lVP.CurrentPriority {
+				lVP.CurrentPriority = maxP
+				latest.VersionProgress[vid] = lVP
+			}
 		}
 	}
 	// 5. 合并本轮决策摘要（保留并发写入的历史轮次，避免重复脱敏存量轮次）
@@ -6370,8 +6595,19 @@ func (m *rssSubMatchCtx) mightApplyCustomWords(title, desc string) bool {
 	if m.customWordAlwaysRun {
 		return true
 	}
+	if len(m.customWordLHSRegexes) == 0 {
+		return false
+	}
+	normTitle := strings.TrimSpace(title)
+	if strings.Contains(normTitle, "{@}") {
+		normTitle = strings.ReplaceAll(normTitle, "{@}", ".")
+	}
+	normDesc := strings.TrimSpace(desc)
+	if strings.Contains(normDesc, "{@}") {
+		normDesc = strings.ReplaceAll(normDesc, "{@}", ".")
+	}
 	for _, re := range m.customWordLHSRegexes {
-		if re.MatchString(title) || (desc != "" && re.MatchString(desc)) {
+		if re.MatchString(normTitle) || (normDesc != "" && re.MatchString(normDesc)) {
 			return true
 		}
 	}
@@ -7221,7 +7457,10 @@ func (c *SubscribeChain) verifyCandidateSameWorkWithBudget(
 	if !cached {
 		if missBudget != nil {
 			if *missBudget <= 0 {
-				// 达到单轮外部消歧配额上限时保守放行，防止异常大批量模糊候选拖垮整轮订阅搜索
+				if !primaryMatchedSubName {
+					// 候选主片名与订阅主名不一致且本轮消歧配额已耗尽，保守拦截防止误下异作品
+					return false, "候选片名与订阅主名不一致且超出本轮同作品消歧配额，保守拦截"
+				}
 				return true, ""
 			}
 			*missBudget--

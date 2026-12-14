@@ -104,6 +104,7 @@ type TransferOutcome struct {
 	Rapid         bool                `json:"rapid"`
 	ActualMode    TransferMode        `json:"mode,omitempty"`
 	Queued        bool                `json:"queued,omitempty"`
+	Deduplicated  bool                `json:"deduplicated,omitempty"`
 	QueueKey      string              `json:"queue_key,omitempty"`
 	QueueState    string              `json:"queue_state,omitempty"`
 	MediaProbed   bool                `json:"media_probed"`
@@ -813,6 +814,7 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 				MediaRelPath: rel,
 				Status:       true,
 				Queued:       true,
+				Deduplicated: true,
 				QueueKey:     trackKey,
 				QueueState:   existingState,
 				ActualMode:   TransferModeLocalUpload115,
@@ -922,13 +924,6 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 		}
 
 		if isBlurayDir {
-			if pendingCloudDelete != nil {
-				if ovHelper, ok := c.deps.CloudExec.(CloudOverwriteHelper); ok {
-					if derr := ovHelper.DeleteCloudFile(ctx, storageSlug, pendingCloudDelete.RemoteFileID, cloudPath, pendingCloudDelete.IsDir); derr != nil {
-						return c.failTask(ctx, task, outcome, fmt.Errorf("覆盖前清理 115 旧原盘目录失败: %w", derr), startedAt)
-					}
-				}
-			}
 			if task.AsyncUpload {
 				bgCtx, bgCancel := context.WithCancel(context.WithoutCancel(ctx))
 				if c.bgCtx != nil {
@@ -955,7 +950,7 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 				c.mu.Unlock()
 
 				handedOff = true
-				go c.runAsyncCloud115BlurayDir(bgCtx, bgCancel, trackKey, task, rel, proj, storageSlug, transferSource, cloudPath, startedAt)
+				go c.runAsyncCloud115BlurayDir(bgCtx, bgCancel, trackKey, task, rel, proj, storageSlug, transferSource, cloudPath, pendingCloudDelete, startedAt)
 
 				outcome.Status = true
 				outcome.Queued = true
@@ -965,6 +960,13 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 				outcome.CloudPath = cloudPath
 				outcome.ActualMode = TransferModeLocalUpload115
 				return outcome, nil
+			}
+			if pendingCloudDelete != nil {
+				if ovHelper, ok := c.deps.CloudExec.(CloudOverwriteHelper); ok {
+					if derr := ovHelper.DeleteCloudFile(ctx, storageSlug, pendingCloudDelete.RemoteFileID, cloudPath, pendingCloudDelete.IsDir); derr != nil {
+						return c.failTask(ctx, task, outcome, fmt.Errorf("覆盖前清理 115 旧原盘目录失败: %w", derr), startedAt)
+					}
+				}
 			}
 			return c.executeCloud115BlurayDir(ctx, task, rel, proj, storageSlug, transferSource, cloudPath, trackKey, outcome, startedAt)
 		}
@@ -2158,6 +2160,7 @@ func (c *TransferChain) runAsyncCloud115BlurayDir(
 	rel domain.MediaRelPath,
 	proj domain.PathProjector,
 	storageSlug, transferSource, cloudPath string,
+	pendingCloudDelete *CloudFileStat,
 	startedAt time.Time,
 ) {
 	outcome := &TransferOutcome{MediaRelPath: rel}
@@ -2173,8 +2176,25 @@ func (c *TransferChain) runAsyncCloud115BlurayDir(
 		}
 	}()
 
+	recordUserCanceled := func(reason string) {
+		isShutdown := c.bgCtx != nil && c.bgCtx.Err() != nil
+		if isShutdown {
+			// 服务优雅停机/热更新重启时不写假失败历史，重启后由自动整理巡检接管续跑
+			finalErr = context.Canceled
+			return
+		}
+		cancelErr := errors.New(reason)
+		histCtx, histCancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer histCancel()
+		finalOutcome, finalErr = c.failTask(histCtx, task, outcome, cancelErr, startedAt)
+	}
+
 	releaseSlot, serr := c.acquireUploadSlot(bgCtx)
 	if serr != nil {
+		if errors.Is(serr, context.Canceled) || bgCtx.Err() != nil {
+			recordUserCanceled("用户已取消 115 原盘排队上传任务")
+			return
+		}
 		finalOutcome, finalErr = c.failTask(bgCtx, task, outcome, serr, startedAt)
 		return
 	}
@@ -2183,13 +2203,44 @@ func (c *TransferChain) runAsyncCloud115BlurayDir(
 	if c.deps.PathMutex != nil {
 		pathUnlock, lerr := c.deps.PathMutex.Acquire(bgCtx, rel)
 		if lerr != nil {
+			if errors.Is(lerr, context.Canceled) || bgCtx.Err() != nil {
+				recordUserCanceled("用户已取消 115 原盘上传任务")
+				return
+			}
 			finalOutcome, finalErr = c.failTask(bgCtx, task, outcome, lerr, startedAt)
 			return
 		}
 		defer pathUnlock()
 	}
 
+	if bgCtx.Err() != nil {
+		recordUserCanceled("用户已取消 115 原盘上传任务")
+		return
+	}
+
+	if pendingCloudDelete != nil {
+		if ovHelper, ok := c.deps.CloudExec.(CloudOverwriteHelper); ok {
+			if derr := ovHelper.DeleteCloudFile(bgCtx, storageSlug, pendingCloudDelete.RemoteFileID, cloudPath, pendingCloudDelete.IsDir); derr != nil {
+				if bgCtx.Err() != nil {
+					recordUserCanceled("用户已取消 115 原盘上传任务")
+					return
+				}
+				finalOutcome, finalErr = c.failTask(bgCtx, task, outcome, fmt.Errorf("覆盖前清理 115 旧原盘目录失败: %w", derr), startedAt)
+				return
+			}
+		}
+	}
+
 	finalOutcome, finalErr = c.executeCloud115BlurayDir(bgCtx, task, rel, proj, storageSlug, transferSource, cloudPath, trackKey, outcome, startedAt)
+	if finalErr != nil && bgCtx.Err() != nil {
+		// 若执行途中因用户取消/服务停机中断，确保按统一语义处理历史记录
+		if c.bgCtx != nil && c.bgCtx.Err() != nil {
+			finalOutcome = nil
+			finalErr = context.Canceled
+		} else if finalOutcome == nil || finalOutcome.TransferID == 0 {
+			recordUserCanceled("用户已取消 115 原盘上传任务")
+		}
+	}
 }
 
 func (c *TransferChain) executeCloud115BlurayDir(

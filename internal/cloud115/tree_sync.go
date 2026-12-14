@@ -605,6 +605,12 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 			}
 			batchOverlay[fid] = nil
 			_ = store.DeleteNode(ctx, slug, fid)
+			if isDir {
+				if oldPath != "" {
+					s.client.invalidateFolderCache(oldPath)
+				}
+				s.client.invalidateFolderCacheByIDs(oldPath == "", fid)
+			}
 			changes = append(changes, TreeChangeEvent{
 				Kind:         TreeChangeDelete,
 				StorageSlug:  slug,
@@ -679,6 +685,15 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 				dirtySeen[fid] = true
 				dirtyOrder = append(dirtyOrder, fid)
 			}
+			if isDir && (kind == TreeChangeMove || kind == TreeChangeRename) {
+				if oldPath != "" {
+					s.client.invalidateFolderCache(oldPath)
+				}
+				if newPath != "" {
+					s.client.invalidateFolderCache(newPath)
+				}
+				s.client.invalidateFolderCacheByIDs(oldPath == "", fid)
+			}
 			changes = append(changes, TreeChangeEvent{
 				Kind:         kind,
 				StorageSlug:  slug,
@@ -702,7 +717,9 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 			}
 		}
 		if len(finalNodes) > 0 {
-			_ = upsertCloudTreeNodesBatch(ctx, store, finalNodes)
+			if err := upsertCloudTreeNodesBatch(ctx, store, finalNodes); err != nil {
+				return nil, fmt.Errorf("批量写入云盘目录树缓存失败: %w", err)
+			}
 		}
 	}
 
@@ -727,7 +744,9 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 	} else if safeAdvance := now - 60; safeAdvance > maxTS {
 		maxTS = safeAdvance
 	}
-	_ = store.SetCursor(ctx, slug, maxTS)
+	if err := store.SetCursor(ctx, slug, maxTS); err != nil {
+		return nil, fmt.Errorf("更新云盘同步游标失败: %w", err)
+	}
 	return &SyncResult{
 		Mode:      "life_event",
 		Cursor:    maxTS,
@@ -857,12 +876,32 @@ func (s *TreeSynchronizer) HealSingleCID(ctx context.Context, cid, dirPath strin
 		}
 	}
 	if len(dirtyNodes) > 0 {
-		_ = upsertCloudTreeNodesBatch(ctx, store, dirtyNodes)
+		if err := upsertCloudTreeNodesBatch(ctx, store, dirtyNodes); err != nil {
+			return nil, fmt.Errorf("单目录自愈批量写入缓存失败: %w", err)
+		}
+	}
+
+	for _, ch := range changes {
+		if ch.IsDir && ch.Kind == TreeChangeRename {
+			if ch.OldCloudPath != "" {
+				s.client.invalidateFolderCache(ch.OldCloudPath)
+			}
+			if ch.CloudPath != "" {
+				s.client.invalidateFolderCache(ch.CloudPath)
+			}
+			s.client.invalidateFolderCacheByIDs(ch.OldCloudPath == "", ch.RemoteFileID)
+		}
 	}
 
 	for id, old := range existingByID {
 		if !seenRemote[id] {
 			_ = store.DeleteNode(ctx, slug, id)
+			if old.IsDir {
+				if old.CloudPath != "" {
+					s.client.invalidateFolderCache(old.CloudPath)
+				}
+				s.client.invalidateFolderCacheByIDs(old.CloudPath == "", id)
+			}
 			changes = append(changes, TreeChangeEvent{
 				Kind:         TreeChangeDelete,
 				StorageSlug:  slug,

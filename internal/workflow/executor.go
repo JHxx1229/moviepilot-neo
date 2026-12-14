@@ -290,6 +290,7 @@ func (e *Engine) ExecuteWithProgressHook(ctx context.Context, wf *Workflow, from
 
 func (e *Engine) executeWithOptions(ctx context.Context, wf *Workflow, fromBegin bool, onStart func(), cb StepCallback, progressCB func(action Action, completed bool)) ExecuteResult {
 	token := NewCancelToken(ctx)
+	defer token.cancel()
 	var wrappedOnStart func()
 	if wf != nil && wf.ID > 0 {
 		wfID := wf.ID
@@ -664,18 +665,18 @@ func (e *dagExecutor) run() ExecuteResult {
 				if nodeID != "" {
 					shallowSnap := shallowSnapshotActionContext(e.ctx)
 					action := e.actions[nodeID]
-					inputs := e.buildActionInputsLocked(action)
 					runtimeData := e.buildActionRuntimeLocked(action)
 					e.mu.Unlock()
 
 					wg.Add(1)
-					go func(act Action, shallow *ActionContext, inp, rt map[string]any) {
+					go func(act Action, shallow *ActionContext, rt map[string]any) {
 						defer wg.Done()
 						snap := finishDeepCloneActionContext(shallow)
+						inputs := e.buildActionInputsFromContext(act, snap)
 						nodeStart := time.Now()
-						res := e.executeActionWithRetry(act, snap, inp, rt)
+						res := e.executeActionWithRetry(act, snap, inputs, rt)
 						e.onNodeComplete(act, res, time.Since(nodeStart).Milliseconds())
-					}(action, shallowSnap, inputs, runtimeData)
+					}(action, shallowSnap, runtimeData)
 					goto nextLoop
 				}
 			}
@@ -1256,11 +1257,11 @@ func (e *dagExecutor) buildExecutionStateLocked() *ExecutionState {
 	}
 }
 
-func (e *dagExecutor) buildActionInputsLocked(action Action) map[string]any {
+func (e *dagExecutor) buildActionInputsFromContext(action Action, ctx *ActionContext) map[string]any {
 	inputs := make(map[string]any)
 	paths := parseInputPaths(action, e.registry.Contract(action.Type))
 	for _, p := range paths {
-		if val, err := resolveActionInput(p, e.ctx); err == nil {
+		if val, err := resolveActionInput(p, ctx); err == nil {
 			inputs[p] = val
 		}
 	}

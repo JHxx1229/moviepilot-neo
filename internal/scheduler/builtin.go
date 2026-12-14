@@ -31,6 +31,7 @@ type BuiltinJobSpec struct {
 	DefaultCron     string
 	DefaultInterval time.Duration
 	InitialDelay    time.Duration
+	DefaultTimeout  time.Duration
 }
 
 // BuiltinJobSpecs 返回全部 11 项内置核心定时任务的默认定义列表。
@@ -113,15 +114,17 @@ func BuiltinJobSpecs() []BuiltinJobSpec {
 			Provider:        "[系统]",
 			LogScope:        domain.ScopeCloud115,
 			DefaultInterval: 15 * time.Minute,
+			DefaultTimeout:  6 * time.Hour,
 		},
 	}
 }
 
-// BuiltinOverride 允许 L4 装配层按用户系统配置覆写某项内置任务的触发器或禁用状态。
+// BuiltinOverride 允许 L4 装配层按用户系统配置覆写某项内置任务的触发器、超时或禁用状态。
 type BuiltinOverride struct {
 	Disabled bool
 	Trigger  Trigger
 	Name     string
+	Timeout  time.Duration
 }
 
 // RegisterBuiltins 根据 L4 传入的业务处理函数映射与可选配置覆写，批量注册全部内置核心任务。
@@ -152,12 +155,17 @@ func (s *Scheduler) RegisterBuiltins(handlers map[string]JobFunc, overrides map[
 		if ov.Name != "" {
 			name = ov.Name
 		}
+		timeout := spec.DefaultTimeout
+		if ov.Timeout != 0 {
+			timeout = ov.Timeout
+		}
 		if err := s.Register(JobConfig{
 			ID:       spec.ID,
 			Name:     name,
 			Provider: spec.Provider,
 			LogScope: spec.LogScope,
 			Trigger:  trigger,
+			Timeout:  timeout,
 			Fn:       fn,
 		}); err != nil {
 			return err

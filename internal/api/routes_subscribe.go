@@ -766,6 +766,9 @@ func (s *Server) handleUpdateSubscribe(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusInternalServerError, "更新订阅失败")
 		return
 	}
+	if s.deps.SubscribeChain != nil {
+		s.deps.SubscribeChain.InvalidateRSSSeenForSubscribe(merged.ID)
+	}
 	s.invalidateSubscribeCalendarCache()
 	s.enrichSubscribeViews([]*chain.SubscribeRecord{&merged})
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Data: merged})
@@ -783,6 +786,7 @@ func (s *Server) handleDeleteSubscribe(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.deps.SubscribeChain != nil {
 		s.deps.SubscribeChain.ReleaseLeasesBySubscribeID(id)
+		s.deps.SubscribeChain.InvalidateRSSSeenForSubscribe(id)
 	}
 	s.invalidateSubscribeCalendarCache()
 	if s.deps.Bus != nil {
@@ -813,6 +817,9 @@ func (s *Server) handleUpdateSubscribeStatus(w http.ResponseWriter, r *http.Requ
 	if err := s.deps.DB.UpdateSubscribeState(r.Context(), id, state); err != nil {
 		writeDetailError(w, http.StatusInternalServerError, "更新订阅状态失败")
 		return
+	}
+	if s.deps.SubscribeChain != nil {
+		s.deps.SubscribeChain.InvalidateRSSSeenForSubscribe(id)
 	}
 	s.invalidateSubscribeCalendarCache()
 	writeJSON(w, http.StatusOK, APIResponse{Success: true})
@@ -1143,6 +1150,7 @@ func (s *Server) handleSubscribeClearProgress(w http.ResponseWriter, r *http.Req
 	}
 	if s.deps.SubscribeChain != nil {
 		s.deps.SubscribeChain.ReleaseLeasesBySubscribeID(id)
+		s.deps.SubscribeChain.InvalidateRSSSeenForSubscribe(id)
 	}
 	s.invalidateSubscribeCalendarCache()
 	s.enrichSubscribeViews([]*chain.SubscribeRecord{sub})
@@ -1192,6 +1200,7 @@ func (s *Server) handleSubscribeRecomputeProgress(w http.ResponseWriter, r *http
 		writeDetailError(w, http.StatusInternalServerError, "重算订阅进度失败")
 		return
 	}
+	s.deps.SubscribeChain.InvalidateRSSSeenForSubscribe(id)
 	s.invalidateSubscribeCalendarCache()
 	s.enrichSubscribeViews([]*chain.SubscribeRecord{sub})
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "订阅进度重算完成", Data: sub})

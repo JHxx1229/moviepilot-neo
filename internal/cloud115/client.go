@@ -238,6 +238,10 @@ func (c *Client) invalidateFolderCache(cloudPath string) {
 }
 
 func (c *Client) invalidateFolderCacheByFileIDs(fileIDs ...string) {
+	c.invalidateFolderCacheByIDs(false, fileIDs...)
+}
+
+func (c *Client) invalidateFolderCacheByIDs(clearIfMissing bool, fileIDs ...string) {
 	if c == nil || len(fileIDs) == 0 {
 		return
 	}
@@ -256,10 +260,21 @@ func (c *Client) invalidateFolderCacheByFileIDs(fileIDs ...string) {
 		return
 	}
 	var affectedPrefixes []string
+	matchedIDs := make(map[string]struct{}, len(idSet))
 	for k, v := range c.folderCache {
 		if _, hit := idSet[v.item.FileID]; hit {
 			affectedPrefixes = append(affectedPrefixes, k)
+			matchedIDs[v.item.FileID] = struct{}{}
+			continue
 		}
+		if _, pHit := idSet[v.item.ParentCID]; pHit {
+			affectedPrefixes = append(affectedPrefixes, k)
+			matchedIDs[v.item.ParentCID] = struct{}{}
+		}
+	}
+	if clearIfMissing && len(matchedIDs) < len(idSet) {
+		clear(c.folderCache)
+		return
 	}
 	for _, p := range affectedPrefixes {
 		delete(c.folderCache, p)

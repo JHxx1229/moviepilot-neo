@@ -467,11 +467,13 @@ func (w *Writer) WriteAtomic(ctx context.Context, in WriteInput) (*WriteResult, 
 			cfg.Logger.InfoContext(ctx, fmt.Sprintf("原子写入 STRM 完成：%s", filepath.Base(strmPath)),
 				"mode", source, "storage", slug, "strm_path", strmPath, "cloud_path", cloudPath)
 		}
-		if cfg.Publisher != nil {
-			cfg.Publisher.Publish(ctx, domain.EventStrmUpdated, rec)
-		}
-		if cfg.Refresher != nil {
-			_ = cfg.Refresher.ScheduleRefresh(ctx, cfg.ServerName, strmPath, in.MediaType)
+		if !in.SkipDBWrite {
+			if cfg.Publisher != nil {
+				cfg.Publisher.Publish(ctx, domain.EventStrmUpdated, rec)
+			}
+			if cfg.Refresher != nil {
+				_ = cfg.Refresher.ScheduleRefresh(ctx, cfg.ServerName, strmPath, in.MediaType)
+			}
 		}
 	} else if cfg.Logger != nil {
 		cfg.Logger.DebugContext(ctx, fmt.Sprintf("STRM 内容未变更，保留原文件：%s", filepath.Base(strmPath)),
@@ -484,6 +486,22 @@ func (w *Writer) WriteAtomic(ctx context.Context, in WriteInput) (*WriteResult, 
 		Unchanged: unchanged,
 		Record:    rec,
 	}, nil
+}
+
+// NotifyWritten 在调用方批量提交 strm_record 事务后补发 EventStrmUpdated 与媒体服务器刷新，确保落库先于外部读取。
+func (w *Writer) NotifyWritten(ctx context.Context, rec *domain.StrmRecord, mediaType domain.MediaType) {
+	if w == nil || rec == nil {
+		return
+	}
+	w.mu.RLock()
+	cfg := w.cfg
+	w.mu.RUnlock()
+	if cfg.Publisher != nil {
+		cfg.Publisher.Publish(ctx, domain.EventStrmUpdated, rec)
+	}
+	if cfg.Refresher != nil && rec.StrmPath != "" {
+		_ = cfg.Refresher.ScheduleRefresh(ctx, cfg.ServerName, rec.StrmPath, mediaType)
+	}
 }
 
 // MoveOrRenameStrm 在云盘文件重命名或移动后原子生成新 .strm，按需同步迁移同主干本地伴生字幕/NFO，再安全清理旧 .strm。

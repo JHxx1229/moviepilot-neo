@@ -508,14 +508,19 @@ type workflowEventHub struct {
 	mu      sync.Mutex
 	gen     map[int64]uint64
 	entries map[int64]workflowEventEntry
+	sem     chan struct{}
+	ctx     context.Context
+	cancel  context.CancelFunc
+	wg      sync.WaitGroup
+	logger  *slog.Logger
+	closed  bool
 }
 
 const defaultEventWorkflowTimeout = 30 * time.Minute
 
 var (
-	wfEventHubsMu    sync.Mutex
-	wfEventHubs      = make(map[*eventbus.Bus]*workflowEventHub)
-	workflowEventSem = make(chan struct{}, 8)
+	wfEventHubsMu sync.Mutex
+	wfEventHubs   = make(map[*eventbus.Bus]*workflowEventHub)
 )
 
 func getOrCreateWorkflowEventHub(bus *eventbus.Bus, create bool) *workflowEventHub {
@@ -526,9 +531,13 @@ func getOrCreateWorkflowEventHub(bus *eventbus.Bus, create bool) *workflowEventH
 	defer wfEventHubsMu.Unlock()
 	hub := wfEventHubs[bus]
 	if hub == nil && create {
+		hCtx, hCancel := context.WithCancel(context.Background())
 		hub = &workflowEventHub{
 			gen:     make(map[int64]uint64),
 			entries: make(map[int64]workflowEventEntry),
+			sem:     make(chan struct{}, 8),
+			ctx:     hCtx,
+			cancel:  hCancel,
 		}
 		wfEventHubs[bus] = hub
 	}
@@ -577,7 +586,7 @@ func makeWorkflowSchedulerJob(database *db.DB, engine *workflow.Engine, workflow
 	}
 }
 
-func syncWorkflowEventSubscription(database *db.DB, engine *workflow.Engine, bus *eventbus.Bus, row *db.WorkflowRow, active bool) {
+func syncWorkflowEventSubscription(database *db.DB, engine *workflow.Engine, bus *eventbus.Bus, row *db.WorkflowRow, active bool, logger *slog.Logger) {
 	if bus == nil || row == nil || row.ID <= 0 {
 		return
 	}
@@ -585,6 +594,11 @@ func syncWorkflowEventSubscription(database *db.DB, engine *workflow.Engine, bus
 	hub := getOrCreateWorkflowEventHub(bus, active)
 	if hub == nil {
 		return
+	}
+	if logger != nil {
+		hub.mu.Lock()
+		hub.logger = logger
+		hub.mu.Unlock()
 	}
 
 	if !active || targetEv == "" {
@@ -602,6 +616,10 @@ func syncWorkflowEventSubscription(database *db.DB, engine *workflow.Engine, bus
 	}
 
 	hub.mu.Lock()
+	if hub.closed {
+		hub.mu.Unlock()
+		return
+	}
 	if cur, exists := hub.entries[row.ID]; exists && cur.eventType == targetEv {
 		// 相同事件类型已订阅，直接复用，防止重复订阅
 		hub.mu.Unlock()
@@ -635,23 +653,37 @@ func syncWorkflowEventSubscription(database *db.DB, engine *workflow.Engine, bus
 		if len(cur.EventConditions) > 0 && !workflow.MatchEventConditions(cur.EventConditions, evMap) {
 			return
 		}
-		// 异步有界派发事件型工作流，避免慢工作流阻塞 EventBus 订阅协程与 Bus.WaitIdle
+		// 异步有界派发事件型工作流，按 Bus 实例隔离并发槽位并纳入停机 WaitGroup 追踪
+		hub.mu.Lock()
+		if hub.closed {
+			hub.mu.Unlock()
+			return
+		}
+		hubLogger := hub.logger
 		select {
-		case workflowEventSem <- struct{}{}:
+		case hub.sem <- struct{}{}:
+			hub.wg.Add(1)
+			hub.mu.Unlock()
 		default:
+			hub.mu.Unlock()
+			if hubLogger != nil {
+				hubLogger.Warn("事件型工作流并发已满，跳过本次触发",
+					"wf_id", cur.ID, "wf_name", cur.Name, "event_type", targetEv, "max_concurrency", cap(hub.sem))
+			}
 			return
 		}
 		go func(wfSnapshot *db.WorkflowRow, payload map[string]any) {
-			defer func() { <-workflowEventSem }()
-			runCtx, cancel := context.WithTimeout(context.WithoutCancel(evCtx), defaultEventWorkflowTimeout)
+			defer hub.wg.Done()
+			defer func() { <-hub.sem }()
+			runCtx, cancel := context.WithTimeout(hub.ctx, defaultEventWorkflowTimeout)
 			defer cancel()
 			_, _ = ExecuteAndPersistWorkflow(runCtx, database, engine, wfSnapshot, true, targetEv, payload)
 		}(cur, evMap)
 	})
 
 	hub.mu.Lock()
-	if hub.gen[wfID] != expectedGen {
-		// 并发期间状态已再次变更，立即撤销本次过期订阅
+	if hub.closed || hub.gen[wfID] != expectedGen {
+		// 并发期间状态已再次变更或 hub 已关闭，立即撤销本次过期订阅
 		hub.mu.Unlock()
 		unsub()
 		return
@@ -686,7 +718,7 @@ func SyncWorkflowTrigger(
 
 	switch trigType {
 	case "timer":
-		syncWorkflowEventSubscription(database, engine, bus, row, false)
+		syncWorkflowEventSubscription(database, engine, bus, row, false, logger)
 		timerExpr := strings.TrimSpace(row.Timer)
 		if timerExpr == "" || sched == nil {
 			if sched != nil {
@@ -701,7 +733,7 @@ func SyncWorkflowTrigger(
 		if sched != nil {
 			sched.RemoveWorkflowJob(row.ID)
 		}
-		syncWorkflowEventSubscription(database, engine, bus, row, strings.TrimSpace(row.EventType) != "")
+		syncWorkflowEventSubscription(database, engine, bus, row, strings.TrimSpace(row.EventType) != "", logger)
 	default:
 		UnsyncWorkflowTrigger(sched, bus, row.ID)
 	}
@@ -763,6 +795,7 @@ func BootstrapWorkflowTriggers(
 		wfEventHubsMu.Unlock()
 		if hub != nil {
 			hub.mu.Lock()
+			hub.closed = true
 			unsubs := make([]func(), 0, len(hub.entries))
 			for id, ent := range hub.entries {
 				if ent.unsub != nil {
@@ -775,6 +808,10 @@ func BootstrapWorkflowTriggers(
 			for _, u := range unsubs {
 				u()
 			}
+			if hub.cancel != nil {
+				hub.cancel()
+			}
+			hub.wg.Wait()
 		}
 	}
 }

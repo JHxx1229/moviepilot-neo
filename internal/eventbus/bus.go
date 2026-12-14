@@ -117,20 +117,27 @@ func (b *Bus) addSubscriber(eventType domain.EventType, handler domain.EventHand
 	if handler == nil || b.closed.Load() {
 		return func() {}
 	}
-	b.mu.RLock()
-	maxQ := b.maxQueueSize
-	b.mu.RUnlock()
 	id := b.nextID.Add(1)
 	ctx, cancel := context.WithCancel(context.Background())
+
+	b.mu.Lock()
+	if b.closed.Load() {
+		b.mu.Unlock()
+		cancel()
+		return func() {}
+	}
 	sub := &asyncSubscriber{
 		id:           id,
 		evType:       eventType,
-		maxQueueSize: maxQ,
+		maxQueueSize: b.maxQueueSize,
 		notify:       make(chan struct{}, 1),
 		handler:      handler,
 		cancel:       cancel,
 	}
+	b.subs[id] = sub
 	sub.wg.Add(1)
+	b.mu.Unlock()
+
 	go func() {
 		defer sub.wg.Done()
 		for {
@@ -174,10 +181,6 @@ func (b *Bus) addSubscriber(eventType domain.EventType, handler domain.EventHand
 			}
 		}
 	}()
-
-	b.mu.Lock()
-	b.subs[id] = sub
-	b.mu.Unlock()
 
 	var once sync.Once
 	return func() {

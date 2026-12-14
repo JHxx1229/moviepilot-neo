@@ -773,6 +773,10 @@ func (r *DBSubscribeRepository) BatchIsDownloadBlacklisted(ctx context.Context, 
 				out[strings.ToLower(strings.TrimSpace(fp))] = true
 			}
 		}
+		if rerr := rows.Err(); rerr != nil {
+			_ = rows.Close()
+			return out, rerr
+		}
 		_ = rows.Close()
 	}
 	return out, nil

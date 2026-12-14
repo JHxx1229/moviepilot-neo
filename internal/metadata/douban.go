@@ -162,20 +162,45 @@ func (c *DoubanClient) getJSONMap(ctx context.Context, targetURL string) (map[st
 }
 
 // GetSubject 采用「Rexxar 移动端 API -> Web subject 页面 JSON-LD 兜底」双通道拉取条目详情（内置 1h LRU+Singleflight 缓存）。
+// ClearCache 清空豆瓣条目详情与搜索内存缓存（供系统缓存清理面板调用）。
+func (c *DoubanClient) ClearCache() {
+	if c == nil {
+		return
+	}
+	if c.subjectCache != nil {
+		c.subjectCache.clear()
+	}
+	if c.searchCache != nil {
+		c.searchCache.clear()
+	}
+}
+
 func (c *DoubanClient) GetSubject(ctx context.Context, idOrURL string) (*domain.MediaInfo, error) {
+	return c.GetSubjectWithOptions(ctx, idOrURL, false)
+}
+
+// GetSubjectWithOptions 获取豆瓣条目详情；forceRefresh 为 true 时跳过本地缓存重新拉取并刷新缓存。
+func (c *DoubanClient) GetSubjectWithOptions(ctx context.Context, idOrURL string, forceRefresh bool) (*domain.MediaInfo, error) {
 	subjectID := ExtractDoubanID(idOrURL)
 	if subjectID == "" {
 		return nil, errors.New("无效的豆瓣条目 ID 或链接")
 	}
 
-	if cached, ok := c.subjectCache.get(subjectID); ok && cached != nil {
-		cp := *cached
-		return &cp, nil
+	if !forceRefresh {
+		if cached, ok := c.subjectCache.get(subjectID); ok && cached != nil {
+			return cloneMediaInfoPtr(cached), nil
+		}
 	}
 
-	info, err := c.subjectSF.Do(ctx, subjectID, func(callCtx context.Context) (*domain.MediaInfo, error) {
-		if cached, ok := c.subjectCache.get(subjectID); ok && cached != nil {
-			return cached, nil
+	sfKey := subjectID
+	if forceRefresh {
+		sfKey = subjectID + "|force"
+	}
+	info, err := c.subjectSF.Do(ctx, sfKey, func(callCtx context.Context) (*domain.MediaInfo, error) {
+		if !forceRefresh {
+			if cached, ok := c.subjectCache.get(subjectID); ok && cached != nil {
+				return cached, nil
+			}
 		}
 		// 主通道：移动端 Rexxar API
 		rexxarURL := fmt.Sprintf("%s/subject/%s", c.rexxarBase, subjectID)
@@ -200,8 +225,7 @@ func (c *DoubanClient) GetSubject(ctx context.Context, idOrURL string) (*domain.
 	if err != nil || info == nil {
 		return nil, err
 	}
-	cp := *info
-	return &cp, nil
+	return cloneMediaInfoPtr(info), nil
 }
 
 func parseDoubanRexxarDetail(subjectID string, detail map[string]any) *domain.MediaInfo {
@@ -394,9 +418,7 @@ func (c *DoubanClient) Search(ctx context.Context, keyword string, limit int) ([
 
 	cacheKey := fmt.Sprintf("%s|%d", strings.ToLower(kw), limit)
 	if cached, ok := c.searchCache.get(cacheKey); ok {
-		out := make([]DiscoverItem, len(cached))
-		copy(out, cached)
-		return out, nil
+		return cloneDiscoverItems(cached), nil
 	}
 
 	resItems, err := c.searchSF.Do(ctx, cacheKey, func(callCtx context.Context) ([]DiscoverItem, error) {
@@ -483,9 +505,7 @@ func (c *DoubanClient) Search(ctx context.Context, keyword string, limit int) ([
 	if err != nil {
 		return nil, err
 	}
-	out := make([]DiscoverItem, len(resItems))
-	copy(out, resItems)
-	return out, nil
+	return cloneDiscoverItems(resItems), nil
 }
 
 func (c *DoubanClient) searchRexxar(ctx context.Context, keyword string, limit int) ([]doubanSearchCandidate, error) {

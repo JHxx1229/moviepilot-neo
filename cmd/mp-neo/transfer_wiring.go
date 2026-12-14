@@ -1127,61 +1127,24 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 			return nil
 		}
 
-		// Step 3: 按 download_hash 查重跳过已成功或已处理失败的种子（防已整理或已失败种子每 5 分钟死循环自动重试；仅上下文取消允许重新整理）
-		// 若历史上已整理成功，同时给下载器种子补打「已整理」标签、释放残余在途租约并同步回填订阅已完成集，彻底阻断状态脱节死循环。
+		// Step 3: 按 download_hash 查重：单文件或整包已处理完的种子直接补标跳过；
+		// 多文件种子若因服务重启仅部分集数已入库、其余集数曾处于后台排队态，则只跳过已处理文件并继续补齐剩余集数。
+		var (
+			hashHandled     bool
+			hashSucceeded   bool
+			hashHandledSrcs map[string]struct{}
+		)
 		if torHash != "" && deps.DB != nil {
-			var handled, succeeded bool
 			if batchTransferStates != nil {
 				st := batchTransferStates[torHash]
-				handled = st.Handled
-				succeeded = st.Succeeded
+				hashHandled = st.Handled
+				hashSucceeded = st.Succeeded
+				hashHandledSrcs = st.HandledSrcs
 			} else {
-				handled, _ = deps.DB.HasHandledTransferByHash(ctx, torHash)
-				if handled {
-					succeeded, _ = deps.DB.HasSuccessfulTransferByHash(ctx, torHash)
+				hashHandled, _ = deps.DB.HasHandledTransferByHash(ctx, torHash)
+				if hashHandled {
+					hashSucceeded, _ = deps.DB.HasSuccessfulTransferByHash(ctx, torHash)
 				}
-			}
-			if handled {
-				if succeeded {
-					if drv, derr := deps.Downloader.Get(item.dlName); derr == nil && drv != nil {
-						_ = drv.SetTorrentTags(ctx, []string{torHash}, []string{"已整理"}, true)
-					}
-					if deps.SubscribeChain != nil {
-						if matched := leasesByHash[torHash]; len(matched) > 0 {
-							type subVerKey struct {
-								subID     int64
-								season    int
-								versionID string
-							}
-							grouped := make(map[subVerKey][]int)
-							for _, ml := range matched {
-								k := subVerKey{subID: ml.Key.SubscribeID, season: ml.Key.Season, versionID: ml.Key.VersionID}
-								if ml.Key.Episode > 0 {
-									grouped[k] = append(grouped[k], ml.Key.Episode)
-								}
-							}
-							for k, eps := range grouped {
-								_ = deps.SubscribeChain.HandleIngestEvent(ctx, chain.TransferCompleteEventPayload{
-									SubscribeID: k.subID,
-									Season:      k.season,
-									Episodes:    eps,
-									VersionID:   k.versionID,
-								})
-							}
-						}
-						deps.SubscribeChain.ReleaseLeasesByHash(torHash)
-					}
-					if deps.Logger != nil {
-						deps.Logger.InfoContext(ctx, "种子已存在成功整理历史，已补打「已整理」标签并跳过重复整理",
-							"downloader", item.dlName,
-							"hash", torHash,
-							"name", item.tor.Name,
-						)
-					}
-				} else if deps.SubscribeChain != nil {
-					deps.SubscribeChain.ReleaseLeasesByHash(torHash)
-				}
-				return nil
 			}
 		}
 
@@ -1241,7 +1204,90 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 			rawPath = filepath.Join(strings.TrimSpace(item.tor.SavePath), strings.TrimSpace(item.tor.Name))
 		}
 		localTarget := deps.Downloader.MapToLocal(item.dlName, rawPath)
-		videoFiles := chain.CollectLocalVideoFilesForMedia(localTarget, boundType)
+
+		isSrcHandled := func(src string) bool {
+			if len(hashHandledSrcs) == 0 {
+				return false
+			}
+			if _, ok := hashHandledSrcs[src]; ok {
+				return true
+			}
+			clean := filepath.Clean(src)
+			if _, ok := hashHandledSrcs[clean]; ok {
+				return true
+			}
+			return false
+		}
+
+		// 快速短路：若已处理且非多文件目录（或目录本身已记录处理），直接沿用原整包跳过逻辑，避免无谓遍历目录
+		var videoFiles []string
+		skipWholeTorrent := false
+		if hashHandled {
+			fi, serr := os.Stat(localTarget)
+			if serr != nil || !fi.IsDir() || len(hashHandledSrcs) == 0 || isSrcHandled(localTarget) {
+				skipWholeTorrent = true
+			} else {
+				videoFiles = chain.CollectLocalVideoFilesForMedia(localTarget, boundType)
+				if len(videoFiles) <= 1 {
+					skipWholeTorrent = true
+				} else {
+					allHandled := true
+					for _, vf := range videoFiles {
+						if !isSrcHandled(vf) {
+							allHandled = false
+							break
+						}
+					}
+					skipWholeTorrent = allHandled
+				}
+			}
+		}
+		if skipWholeTorrent {
+			if hashSucceeded {
+				if drv, derr := deps.Downloader.Get(item.dlName); derr == nil && drv != nil {
+					_ = drv.SetTorrentTags(ctx, []string{torHash}, []string{"已整理"}, true)
+				}
+				if deps.SubscribeChain != nil {
+					if matched := leasesByHash[torHash]; len(matched) > 0 {
+						type subVerKey struct {
+							subID     int64
+							season    int
+							versionID string
+						}
+						grouped := make(map[subVerKey][]int)
+						for _, ml := range matched {
+							k := subVerKey{subID: ml.Key.SubscribeID, season: ml.Key.Season, versionID: ml.Key.VersionID}
+							if ml.Key.Episode > 0 {
+								grouped[k] = append(grouped[k], ml.Key.Episode)
+							}
+						}
+						for k, eps := range grouped {
+							_ = deps.SubscribeChain.HandleIngestEvent(ctx, chain.TransferCompleteEventPayload{
+								SubscribeID: k.subID,
+								Season:      k.season,
+								Episodes:    eps,
+								VersionID:   k.versionID,
+							})
+						}
+					}
+					deps.SubscribeChain.ReleaseLeasesByHash(torHash)
+				}
+				if deps.Logger != nil {
+					deps.Logger.InfoContext(ctx, "种子已存在成功整理历史，已补打「已整理」标签并跳过重复整理",
+						"downloader", item.dlName,
+						"hash", torHash,
+						"name", item.tor.Name,
+					)
+				}
+			} else if deps.SubscribeChain != nil {
+				deps.SubscribeChain.ReleaseLeasesByHash(torHash)
+			}
+			return nil
+		}
+
+		if videoFiles == nil {
+			videoFiles = chain.CollectLocalVideoFilesForMedia(localTarget, boundType)
+		}
 		if len(videoFiles) == 0 {
 			if torHash != "" && deps.DB != nil && ctx.Err() == nil {
 				_, _ = chain.NewDBTransferHistoryStore(deps.DB).InsertTransferHistory(ctx, &chain.TransferHistoryRecord{
@@ -1352,14 +1398,22 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 		usedBatchRelPaths := make(map[string]int, len(videoFiles))
 		usedBatchCompanions := make(map[string]bool, len(videoFiles)*2)
 		var (
-			torrentSucceeded atomic.Int64
-			torrentPending   atomic.Int64
-			finalizeTagOnce  sync.Once
+			torrentSucceeded     atomic.Int64
+			torrentPending       atomic.Int64
+			torrentSkippedActive atomic.Int64
+			finalizeTagOnce      sync.Once
 		)
-		// 初始引用计数为 1，代表主循环尚未扫完该种子；每有异步排队项 +1，每完成一项或扫完循环 -1，归零且有真实入库时统一贴「已整理」标签并释放租约
+		if hashSucceeded {
+			// 多文件重启续跑场景：历史上已有部分文件成功，后续剩余文件完成后允许统一贴「已整理」标签
+			torrentSucceeded.Store(1)
+		}
+		// 初始引用计数为 1，代表主循环尚未扫完该种子；每有异步排队项 +1，每完成一项或扫完循环 -1，归零且无跳过在途项、有真实入库时统一贴「已整理」标签并释放租约
 		torrentPending.Store(1)
 		finalizeTorrentIfReady := func(cbCtx context.Context) {
 			if torrentPending.Add(-1) != 0 {
+				return
+			}
+			if torrentSkippedActive.Load() > 0 {
 				return
 			}
 			if torrentSucceeded.Load() <= 0 || torHash == "" {
@@ -1390,6 +1444,9 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 					endBatchScope()
 				}
 				return err
+			}
+			if isSrcHandled(vf) {
+				continue
 			}
 			dirChain := buildDirChainForFile(vf, localTarget)
 			subHint := ""
@@ -1608,12 +1665,13 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 			}
 
 			if deps.TransferChain.HasActiveSrcPath(vf) {
+				torrentSkippedActive.Add(1)
 				torrentQueued = true
 				continue
 			}
 
 			// Step 7: 调用 TransferChain.Execute 执行整理 + MediaInfo 落库 + transferhistory + EventTransferComplete
-			// 注意：先预增 torrentPending 以防异步协程在 Execute 返回前瞬间完成导致计数错位；若未走异步则立即减回
+			// 注意：先预增 torrentPending 以防异步协程在 Execute 返回前瞬间完成导致计数错位；若未走异步或命中去重则立即减回
 			torrentPending.Add(1)
 			out, terr := deps.TransferChain.Execute(ctx, chain.TransferTask{
 				SrcStorage:     "local",
@@ -1653,7 +1711,13 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 			}
 			if out != nil && out.Queued {
 				// 延迟秒传或后台分片上传任务尚未真正入库：严禁提前贴「已整理」标签，交由 OnAsyncComplete 在真实落盘后打标
-				queuedFilesAtomic.Add(1)
+				if out.Deduplicated {
+					// 命中去重不会触发本次 OnAsyncComplete，立即回退预增计数并阻止提前打标
+					torrentPending.Add(-1)
+					torrentSkippedActive.Add(1)
+				} else {
+					queuedFilesAtomic.Add(1)
+				}
 				torrentQueued = true
 				continue
 			}

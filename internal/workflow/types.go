@@ -892,6 +892,64 @@ func deepCloneAny(v any) any {
 		out := make([]byte, len(x))
 		copy(out, x)
 		return out
+	case []TorrentContext:
+		if x == nil {
+			return nil
+		}
+		out := make([]TorrentContext, len(x))
+		for i := range x {
+			tc := x[i]
+			tc.MetaInfo = cloneParsedMediaPtr(tc.MetaInfo)
+			if tc.MediaInfo != nil {
+				m := cloneMediaInfoValue(*tc.MediaInfo)
+				tc.MediaInfo = &m
+			}
+			tc.TorrentInfo = cloneTorrentInfoPtr(tc.TorrentInfo)
+			tc.FilterDecision = cloneFilterDecisionPtr(tc.FilterDecision)
+			out[i] = tc
+		}
+		return out
+	case []domain.MediaInfo:
+		if x == nil {
+			return nil
+		}
+		out := make([]domain.MediaInfo, len(x))
+		for i := range x {
+			out[i] = cloneMediaInfoValue(x[i])
+		}
+		return out
+	case []FileItem:
+		if x == nil {
+			return nil
+		}
+		out := make([]FileItem, len(x))
+		copy(out, x)
+		return out
+	case []DownloadTask:
+		if x == nil {
+			return nil
+		}
+		out := make([]DownloadTask, len(x))
+		copy(out, x)
+		return out
+	case []SiteItem:
+		if x == nil {
+			return nil
+		}
+		out := make([]SiteItem, len(x))
+		copy(out, x)
+		return out
+	case []SubscribeItem:
+		if x == nil {
+			return nil
+		}
+		out := make([]SubscribeItem, len(x))
+		for i := range x {
+			cp := x[i]
+			cp.Season = cloneIntPtr(x[i].Season)
+			out[i] = cp
+		}
+		return out
 	default:
 		// 未知复杂结构体兜底走 JSON 隔离
 		b, err := json.Marshal(v)
@@ -981,6 +1039,7 @@ func cloneParsedMediaPtr(src *domain.ParsedMedia) *domain.ParsedMedia {
 	cp.CustomWords = cloneStringSlice(src.CustomWords)
 	cp.ApplyWords = cloneStringSlice(src.ApplyWords)
 	cp.NegatedFeatures = cloneStringSlice(src.NegatedFeatures)
+	cp.Negated.RawTerms = cloneStringSlice(src.Negated.RawTerms)
 	if src.Tokens != nil {
 		cp.Tokens = make([]domain.DialectToken, len(src.Tokens))
 		copy(cp.Tokens, src.Tokens)

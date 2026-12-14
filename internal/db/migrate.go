@@ -654,27 +654,34 @@ func (d *DB) Migrate(ctx context.Context) error {
 	}
 
 	// 增量维护 strm_record.mediainfo_status 冗余状态列及部分索引（将 ListPendingMediaInfoStrms 从 2.54s 全表 HashJoin 压至 <0.1ms）
-	addedMIStatus := false
-	if _, err := d.Exec(ctx, `ALTER TABLE strm_record ADD COLUMN mediainfo_status TEXT NOT NULL DEFAULT 'pending'`); err == nil {
-		addedMIStatus = true
-	} else {
+	if _, err := d.Exec(ctx, `ALTER TABLE strm_record ADD COLUMN mediainfo_status TEXT NOT NULL DEFAULT 'pending'`); err != nil {
 		msg := strings.ToLower(err.Error())
 		if !strings.Contains(msg, "duplicate column") && !strings.Contains(msg, "already exists") && !strings.Contains(msg, "42701") {
 			return fmt.Errorf("扩展 strm_record.mediainfo_status 失败: %w", err)
 		}
 	}
-	if addedMIStatus {
-		// 首次加列后按 strm_mediainfo_cache 一次性同步历史 ready/failed 状态
-		_, _ = d.Exec(ctx, `
-			UPDATE strm_record
-			SET mediainfo_status = COALESCE(
-				(SELECT c.probe_status FROM strm_mediainfo_cache c WHERE c.media_rel_path = strm_record.media_rel_path AND strm_record.media_rel_path != '' ORDER BY c.id DESC LIMIT 1),
-				'pending'
-			)
-			WHERE media_rel_path != ''
-		`)
-	}
 	_, _ = d.Exec(ctx, `CREATE INDEX IF NOT EXISTS ix_strm_record_pending_mi ON strm_record (updated_at DESC) WHERE mediainfo_status = 'pending' AND media_rel_path != ''`)
 	_, _ = d.Exec(ctx, `CREATE INDEX IF NOT EXISTS ix_strm_record_mediainfo_status ON strm_record (mediainfo_status)`)
+	// 幂等对账：修复旧版本已建列但尚未回填或被历史数据遗留为 pending 的 strm_record.mediainfo_status（仅扫描滞后行，健康库 0 行更新）
+	_, _ = d.Exec(ctx, `
+		UPDATE strm_record
+		SET mediainfo_status = COALESCE(
+			(SELECT c.probe_status FROM strm_mediainfo_cache c
+			 WHERE c.media_rel_path = strm_record.media_rel_path
+			   AND strm_record.media_rel_path != ''
+			   AND (strm_record.pick_code = '' OR c.pick_code = '' OR c.pick_code = strm_record.pick_code)
+			 ORDER BY CASE c.probe_status WHEN 'ready' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END ASC, c.id DESC
+			 LIMIT 1),
+			'pending'
+		)
+		WHERE media_rel_path != ''
+		  AND (mediainfo_status = '' OR mediainfo_status = 'pending')
+		  AND EXISTS (
+			  SELECT 1 FROM strm_mediainfo_cache c
+			  WHERE c.media_rel_path = strm_record.media_rel_path
+			    AND (strm_record.pick_code = '' OR c.pick_code = '' OR c.pick_code = strm_record.pick_code)
+			    AND c.probe_status != 'pending'
+		  )
+	`)
 	return nil
 }

@@ -107,16 +107,29 @@ func (d *DB) GetStrmByPath(ctx context.Context, strmPath string) (*domain.StrmRe
 }
 
 // ListStrmByPathPrefix 查询路径本身或该目录下所有 STRM 记录（支持 Emby 整剧/整季/电影目录同步删除）。
-// 使用严格前缀范围条件 (>= p+"/" AND < p+"0") 命中 strm_path 唯一索引，避免 SQLite 大小写不敏感 LIKE 全表扫描。
+// SQLite 默认 BINARY 排序规则下使用严格前缀范围 (>= p+"/" AND < p+"0") 命中 strm_path 唯一索引；
+// PostgreSQL 兼容任意 locale 排序规则，使用严格转义的 LIKE ESCAPE '\' 避免非 C 排序规则下 '0' 排在字母/中文之前导致返回 0 行。
 func (d *DB) ListStrmByPathPrefix(ctx context.Context, pathPrefix string) ([]domain.StrmRecord, error) {
 	p := strings.TrimRight(strings.TrimSpace(pathPrefix), "/")
 	if p == "" {
 		return nil, nil
 	}
-	rows, err := d.Query(ctx,
-		`SELECT `+strmRecordCols+` FROM strm_record WHERE strm_path = ? OR (strm_path >= ? AND strm_path < ?) ORDER BY id ASC LIMIT 500`,
-		p, p+"/", p+"0",
+	var (
+		rows *sql.Rows
+		err  error
 	)
+	if d.Dialect == DialectSQLite {
+		rows, err = d.Query(ctx,
+			`SELECT `+strmRecordCols+` FROM strm_record WHERE strm_path = ? OR (strm_path >= ? AND strm_path < ?) ORDER BY id ASC LIMIT 500`,
+			p, p+"/", p+"0",
+		)
+	} else {
+		escaped := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(p)
+		rows, err = d.Query(ctx,
+			`SELECT `+strmRecordCols+` FROM strm_record WHERE strm_path = ? OR strm_path LIKE ? ESCAPE '\' ORDER BY id ASC LIMIT 500`,
+			p, escaped+"/%",
+		)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -168,7 +181,13 @@ const upsertStrmRecordSQL = `
 		source, transfer_id, cloud_uploaded, mediainfo_status, updated_at
 	) VALUES (
 		?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-		COALESCE((SELECT c.probe_status FROM strm_mediainfo_cache c WHERE c.media_rel_path = ? AND ? != '' ORDER BY c.id DESC LIMIT 1), 'pending'),
+		COALESCE((
+			SELECT c.probe_status FROM strm_mediainfo_cache c
+			WHERE c.media_rel_path = ? AND ? != ''
+			  AND (? = '' OR c.pick_code = '' OR c.pick_code = ?)
+			ORDER BY CASE c.probe_status WHEN 'ready' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END ASC, c.id DESC
+			LIMIT 1
+		), 'pending'),
 		?
 	)
 	ON CONFLICT(strm_path) DO UPDATE SET
@@ -184,6 +203,7 @@ const upsertStrmRecordSQL = `
 		source = excluded.source,
 		transfer_id = COALESCE(excluded.transfer_id, strm_record.transfer_id),
 		cloud_uploaded = excluded.cloud_uploaded,
+		mediainfo_status = excluded.mediainfo_status,
 		updated_at = excluded.updated_at
 `
 
@@ -212,7 +232,9 @@ func (d *DB) UpsertStrmRecord(ctx context.Context, rec *domain.StrmRecord) error
 	_, err := d.Exec(ctx, upsertStrmRecordSQL,
 		rec.StrmPath, rec.MediaRelPath, rec.StorageSlug, rec.RemoteFileID, rec.PickCode,
 		rec.ShareCode, rec.ShareReceiveCode, rec.CloudPath, rec.FileSize, rec.SHA1,
-		rec.Source, tid, rec.CloudUploaded, rec.MediaRelPath, rec.MediaRelPath, now,
+		rec.Source, tid, rec.CloudUploaded,
+		rec.MediaRelPath, rec.MediaRelPath, rec.PickCode, rec.PickCode,
+		now,
 	)
 	return err
 }
@@ -257,7 +279,9 @@ func (d *DB) UpsertStrmRecordsBatch(ctx context.Context, recs []*domain.StrmReco
 				if _, err := stmt.ExecContext(ctx,
 					rec.StrmPath, rec.MediaRelPath, rec.StorageSlug, rec.RemoteFileID, rec.PickCode,
 					rec.ShareCode, rec.ShareReceiveCode, rec.CloudPath, rec.FileSize, rec.SHA1,
-					rec.Source, tid, rec.CloudUploaded, rec.MediaRelPath, rec.MediaRelPath, now,
+					rec.Source, tid, rec.CloudUploaded,
+					rec.MediaRelPath, rec.MediaRelPath, rec.PickCode, rec.PickCode,
+					now,
 				); err != nil {
 					return err
 				}
@@ -421,8 +445,12 @@ func (d *DB) UpsertStrmMediaInfo(ctx context.Context, info *domain.StrmMediaInfo
 		info.ProbedSource, info.ProbeStatus, info.LastError, now,
 	)
 	if err == nil && strings.TrimSpace(info.MediaRelPath) != "" {
-		// 同步更新 strm_record.mediainfo_status 维护部分索引一致性
-		_, _ = d.Exec(ctx, `UPDATE strm_record SET mediainfo_status = ? WHERE media_rel_path = ?`, info.ProbeStatus, info.MediaRelPath)
+		// 同步更新 strm_record.mediainfo_status 维护部分索引一致性（按 pick_code 精确对齐，防止旧版本探测覆盖洗版新文件）
+		if strings.TrimSpace(info.PickCode) != "" {
+			_, _ = d.Exec(ctx, `UPDATE strm_record SET mediainfo_status = ? WHERE media_rel_path = ? AND (pick_code = '' OR pick_code = ?)`, info.ProbeStatus, info.MediaRelPath, info.PickCode)
+		} else {
+			_, _ = d.Exec(ctx, `UPDATE strm_record SET mediainfo_status = ? WHERE media_rel_path = ?`, info.ProbeStatus, info.MediaRelPath)
+		}
 	}
 	return err
 }
@@ -448,7 +476,7 @@ func (d *DB) EnsurePendingStrmMediaInfoBatch(ctx context.Context, items []*domai
 			updated_at = excluded.updated_at
 		WHERE strm_mediainfo_cache.probe_status != 'ready'
 	`
-	const qSyncStatus = `UPDATE strm_record SET mediainfo_status = 'pending' WHERE media_rel_path = ? AND mediainfo_status != 'ready' AND mediainfo_status != 'pending'`
+	const qSyncStatus = `UPDATE strm_record SET mediainfo_status = 'pending' WHERE media_rel_path = ? AND (? = '' OR pick_code = '' OR pick_code = ?) AND mediainfo_status != 'ready' AND mediainfo_status != 'pending'`
 	now := time.Now().UTC()
 	for start := 0; start < len(items); start += chunkSize {
 		end := start + chunkSize
@@ -482,7 +510,7 @@ func (d *DB) EnsurePendingStrmMediaInfoBatch(ctx context.Context, items []*domai
 					return err
 				}
 				if strings.TrimSpace(info.MediaRelPath) != "" {
-					_, _ = syncStmt.ExecContext(ctx, info.MediaRelPath)
+					_, _ = syncStmt.ExecContext(ctx, info.MediaRelPath, info.PickCode, info.PickCode)
 				}
 			}
 			return nil

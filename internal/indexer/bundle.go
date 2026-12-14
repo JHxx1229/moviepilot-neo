@@ -235,6 +235,7 @@ type BundleRegistry struct {
 	configDir     string
 	hotMtime      int64
 	manifestTime  int64
+	hotGen        uint64
 	hot           *HotOverlayConfig
 	lastStatNano  atomic.Int64
 	resolvedCache map[string]SiteDefinition
@@ -394,6 +395,7 @@ func (r *BundleRegistry) ReloadHotOverlay() {
 		r.hot = nil
 		r.hotMtime = 0
 		r.manifestTime = 0
+		r.hotGen++
 		r.resolvedCache = make(map[string]SiteDefinition, 64)
 		r.mu.Unlock()
 		return
@@ -440,6 +442,7 @@ func (r *BundleRegistry) ReloadHotOverlay() {
 	r.hot = &overlay
 	r.hotMtime = fi.ModTime().UnixNano()
 	r.manifestTime = mTime
+	r.hotGen++
 	r.resolvedCache = make(map[string]SiteDefinition, 64)
 	r.mu.Unlock()
 }
@@ -515,6 +518,7 @@ func (r *BundleRegistry) GetIndexSites() map[string]SiteDefinition {
 }
 
 // ResolveSite 根据域名查找并展开站点定义（应用热更覆盖 + 通用模板继承 + 缓存复用，严禁污染共享模板）。
+// 注意：返回的 ResolvedSite.Def 嵌套字段（Search/Torrents/Browse/Category/Headers）由缓存只读共享，调用方严禁就地修改。
 // 未通过站点认证（authLevel < 2）时仅允许访问 public == true 的公开站。
 func (r *BundleRegistry) ResolveSite(domain string, authLevel int, rt *RuntimeSiteConfig) (*ResolvedSite, bool) {
 	r.maybeReloadHotOverlay()
@@ -527,6 +531,7 @@ func (r *BundleRegistry) ResolveSite(domain string, authLevel int, rt *RuntimeSi
 	foundInCatalog := false
 
 	r.mu.RLock()
+	snapGen := r.hotGen
 	if cached, ok := r.resolvedCache[norm]; ok {
 		resolvedDef = cached
 		foundInCatalog = true
@@ -582,10 +587,12 @@ func (r *BundleRegistry) ResolveSite(domain string, authLevel int, rt *RuntimeSi
 
 		if foundInCatalog {
 			r.mu.Lock()
-			if r.resolvedCache == nil {
-				r.resolvedCache = make(map[string]SiteDefinition, 64)
+			if r.hotGen == snapGen {
+				if r.resolvedCache == nil {
+					r.resolvedCache = make(map[string]SiteDefinition, 64)
+				}
+				r.resolvedCache[norm] = resolvedDef
 			}
-			r.resolvedCache[norm] = resolvedDef
 			r.mu.Unlock()
 		}
 	}

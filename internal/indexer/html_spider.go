@@ -2016,9 +2016,10 @@ func parseModernNexusFallbackRows(doc *html.Node, htmlBody string, site *Resolve
 		}
 
 		var imdb string
-		if ia := queryFirstCSS(row, `a[href*="imdb.com/title/tt"]`); ia != nil {
+		for _, ia := range queryAllCSS(row, `a[href*="imdb.com/title/tt"]`) {
 			if im := reIMDbTT.FindString(getAttr(ia, "href")); im != "" {
 				imdb = im
+				break
 			}
 		}
 
@@ -2112,9 +2113,9 @@ func hasMultipleTorrentIDs(n *html.Node, cache map[*html.Node]bool) bool {
 func findFallbackDownloadHref(row *html.Node, modernNexus bool) string {
 	sel := `a[href*="download.php?id="]`
 	if !modernNexus {
-		sel = `a[href*="/dl/"], a.dl_a, a[href*="download.php?id="]`
+		sel = `a[href*="/dl/"], a.dl_a[href], a[href*="download.php?id="]`
 	}
-	if a := queryFirstCSS(row, sel); a != nil {
+	for _, a := range queryAllCSS(row, sel) {
 		if href := strings.TrimSpace(getAttr(a, "href")); href != "" {
 			return href
 		}

@@ -312,6 +312,17 @@ func cloneDiscoverItem(d DiscoverItem) DiscoverItem {
 	return cp
 }
 
+func cloneDiscoverItems(items []DiscoverItem) []DiscoverItem {
+	if items == nil {
+		return nil
+	}
+	out := make([]DiscoverItem, len(items))
+	for i := range items {
+		out[i] = cloneDiscoverItem(items[i])
+	}
+	return out
+}
+
 func cloneMediaInfo(src domain.MediaInfo) domain.MediaInfo {
 	cp := src
 	if src.Season != nil {

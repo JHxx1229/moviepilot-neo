@@ -406,9 +406,9 @@ func MatchLongestPrefixSection(targetPath string, sections []PlexSection) (secti
 		return "", "", false
 	}
 
-	// 若传入的是具体媒体文件（带扩展名），刷新其父目录；若本身就是目录或恰好等于库根，刷新该目录
+	// 若传入的是具体媒体/STRM 文件（已知媒体扩展名），刷新其父目录；若本身就是目录（含带点号片名目录）或恰好等于库根，刷新该目录
 	dir := normTarget
-	if normTarget != bestLoc && path.Ext(path.Base(normTarget)) != "" {
+	if normTarget != bestLoc && hasKnownMediaFileExt(normTarget) {
 		dir = path.Dir(normTarget)
 	}
 	return bestSec, dir, true
@@ -430,6 +430,9 @@ func normalizePosixPath(p string) string {
 func (c *PlexClient) RefreshByPaths(ctx context.Context, paths []string) error {
 	if len(paths) == 0 {
 		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	c.mu.RLock()
 	secs := c.sections
@@ -463,16 +466,59 @@ func (c *PlexClient) RefreshByPaths(ctx context.Context, paths []string) error {
 		}
 	}
 
-	var firstErr error
-	for _, rk := range ordered {
-		endpoint := fmt.Sprintf("/library/sections/%s/refresh?path=%s", url.PathEscape(rk.sectionID), url.QueryEscape(rk.dir))
-		if err := c.doRequest(ctx, http.MethodGet, endpoint, nil); err != nil && firstErr == nil {
-			firstErr = err
+	if len(ordered) == 0 {
+		if needFullFallback {
+			return c.RefreshRoot(ctx)
 		}
+		return nil
 	}
-	if needFullFallback && len(ordered) == 0 {
-		return c.RefreshRoot(ctx)
+	if len(ordered) == 1 {
+		rk := ordered[0]
+		endpoint := fmt.Sprintf("/library/sections/%s/refresh?path=%s", url.PathEscape(rk.sectionID), url.QueryEscape(rk.dir))
+		return c.doRequest(ctx, http.MethodGet, endpoint, nil)
 	}
+
+	const maxWorkers = 4
+	workers := maxWorkers
+	if len(ordered) < workers {
+		workers = len(ordered)
+	}
+	jobs := make(chan refreshKey, len(ordered))
+	for _, rk := range ordered {
+		jobs <- rk
+	}
+	close(jobs)
+
+	var (
+		errMu    sync.Mutex
+		firstErr error
+		wg       sync.WaitGroup
+	)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for rk := range jobs {
+				if err := ctx.Err(); err != nil {
+					errMu.Lock()
+					if firstErr == nil {
+						firstErr = err
+					}
+					errMu.Unlock()
+					return
+				}
+				endpoint := fmt.Sprintf("/library/sections/%s/refresh?path=%s", url.PathEscape(rk.sectionID), url.QueryEscape(rk.dir))
+				if err := c.doRequest(ctx, http.MethodGet, endpoint, nil); err != nil {
+					errMu.Lock()
+					if firstErr == nil {
+						firstErr = err
+					}
+					errMu.Unlock()
+				}
+			}
+		}()
+	}
+	wg.Wait()
 	return firstErr
 }
 

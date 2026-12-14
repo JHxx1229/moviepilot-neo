@@ -330,7 +330,7 @@ func (a *Aggregator) scrapeUncached(
 		fetchWG.Add(1)
 		go func() {
 			defer fetchWG.Done()
-			info, err := a.douban.GetSubject(ctx, q.DoubanID)
+			info, err := a.douban.GetSubjectWithOptions(ctx, q.DoubanID, q.ForceRefresh)
 			if err != nil {
 				recordErr(SourceDouban, err)
 				return

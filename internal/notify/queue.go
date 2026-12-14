@@ -117,6 +117,13 @@ type ChannelRegistration struct {
 	Switches []string // 如 ["资源下载", "整理入库", "订阅"]；为空表示接收全部
 }
 
+type workerHandle struct {
+	stopCh     chan struct{}
+	doneCh     chan struct{}
+	cancel     context.CancelFunc
+	stopClosed bool
+}
+
 // Dispatcher 实现 domain.NotificationSender 窄接口、多渠道分发与按渠道隔离的有界异步重试队列。
 type Dispatcher struct {
 	opts QueueOptions
@@ -127,6 +134,7 @@ type Dispatcher struct {
 	channelSwitchs map[string]map[string]bool
 	globalSwitchs  map[string]bool // 显式配置为关闭（false）的分类
 	workers        map[string]*channelWorker
+	detached       []workerHandle
 	running        bool
 	closed         bool
 	baseCtx        context.Context
@@ -230,31 +238,60 @@ func (d *Dispatcher) Register(driver ChannelDriver) {
 	d.ensureWorkerLocked(key)
 }
 
+func (d *Dispatcher) detachWorkerLocked(cw *channelWorker) (workerHandle, bool) {
+	if cw == nil || !cw.running {
+		return workerHandle{}, false
+	}
+	h := workerHandle{
+		stopCh:     cw.stopCh,
+		doneCh:     cw.doneCh,
+		cancel:     cw.cancel,
+		stopClosed: true,
+	}
+	cw.running = false
+	cw.stopCh = nil
+	cw.doneCh = nil
+	cw.cancel = nil
+	// 顺带清理已退出的历史 detached worker，防止高频热重载无限累积
+	kept := d.detached[:0]
+	for _, old := range d.detached {
+		select {
+		case <-old.doneCh:
+		default:
+			kept = append(kept, old)
+		}
+	}
+	d.detached = append(kept, h)
+	return h, true
+}
+
+func stopDetachedHandle(h workerHandle) {
+	if h.stopCh != nil {
+		close(h.stopCh)
+	}
+	if h.cancel != nil {
+		h.cancel()
+	}
+}
+
 // Unregister 注销指定名称的通知渠道。
 func (d *Dispatcher) Unregister(name string) {
 	key := strings.ToLower(strings.TrimSpace(name))
-	var removed *channelWorker
+	var (
+		detached workerHandle
+		hasDet   bool
+	)
 	d.mu.Lock()
 	delete(d.channels, key)
 	delete(d.channelTypes, key)
 	delete(d.channelSwitchs, key)
 	if cw, ok := d.workers[key]; ok {
 		delete(d.workers, key)
-		removed = cw
+		detached, hasDet = d.detachWorkerLocked(cw)
 	}
 	d.mu.Unlock()
-	stopDetachedChannelWorker(removed)
-}
-
-func stopDetachedChannelWorker(cw *channelWorker) {
-	if cw == nil || !cw.running {
-		return
-	}
-	if cw.stopCh != nil {
-		close(cw.stopCh)
-	}
-	if cw.cancel != nil {
-		cw.cancel()
+	if hasDet {
+		stopDetachedHandle(detached)
 	}
 }
 
@@ -306,7 +343,7 @@ func (d *Dispatcher) ReplaceAllWithMeta(regs []ChannelRegistration, globalDisabl
 			}
 		}
 	}
-	var removed []*channelWorker
+	var removed []workerHandle
 	d.mu.Lock()
 	d.channels = next
 	d.channelTypes = nextTypes
@@ -315,15 +352,17 @@ func (d *Dispatcher) ReplaceAllWithMeta(regs []ChannelRegistration, globalDisabl
 	for k, cw := range d.workers {
 		if _, keep := next[k]; !keep {
 			delete(d.workers, k)
-			removed = append(removed, cw)
+			if h, ok := d.detachWorkerLocked(cw); ok {
+				removed = append(removed, h)
+			}
 		}
 	}
 	for k := range next {
 		d.ensureWorkerLocked(k)
 	}
 	d.mu.Unlock()
-	for _, cw := range removed {
-		stopDetachedChannelWorker(cw)
+	for _, h := range removed {
+		stopDetachedHandle(h)
 	}
 }
 
@@ -395,17 +434,27 @@ func (d *Dispatcher) Start(ctx context.Context) {
 func (d *Dispatcher) Close(ctx context.Context) error {
 	d.mu.Lock()
 	d.closed = true
-	if !d.running {
-		d.mu.Unlock()
-		return nil
-	}
+	wasRunning := d.running
 	d.running = false
-	snapshot := make([]*channelWorker, 0, len(d.workers))
-	for _, cw := range d.workers {
-		if cw != nil && cw.running {
-			cw.running = false
-			snapshot = append(snapshot, cw)
+	snapshot := make([]workerHandle, 0, len(d.workers)+len(d.detached))
+	if wasRunning {
+		for _, cw := range d.workers {
+			if cw != nil && cw.running {
+				snapshot = append(snapshot, workerHandle{
+					stopCh: cw.stopCh,
+					doneCh: cw.doneCh,
+					cancel: cw.cancel,
+				})
+				cw.running = false
+				cw.stopCh = nil
+				cw.doneCh = nil
+				cw.cancel = nil
+			}
 		}
+	}
+	if len(d.detached) > 0 {
+		snapshot = append(snapshot, d.detached...)
+		d.detached = nil
 	}
 	d.mu.Unlock()
 
@@ -413,9 +462,9 @@ func (d *Dispatcher) Close(ctx context.Context) error {
 		return nil
 	}
 
-	for _, cw := range snapshot {
-		if cw.stopCh != nil {
-			close(cw.stopCh)
+	for _, h := range snapshot {
+		if !h.stopClosed && h.stopCh != nil {
+			close(h.stopCh)
 		}
 	}
 
@@ -431,9 +480,9 @@ func (d *Dispatcher) Close(ctx context.Context) error {
 
 	allDone := make(chan struct{})
 	go func() {
-		for _, cw := range snapshot {
-			if cw.doneCh != nil {
-				<-cw.doneCh
+		for _, h := range snapshot {
+			if h.doneCh != nil {
+				<-h.doneCh
 			}
 		}
 		close(allDone)
@@ -441,16 +490,16 @@ func (d *Dispatcher) Close(ctx context.Context) error {
 
 	select {
 	case <-allDone:
-		for _, cw := range snapshot {
-			if cw.cancel != nil {
-				cw.cancel()
+		for _, h := range snapshot {
+			if h.cancel != nil {
+				h.cancel()
 			}
 		}
 		return nil
 	case <-drainCtx.Done():
-		for _, cw := range snapshot {
-			if cw.cancel != nil {
-				cw.cancel()
+		for _, h := range snapshot {
+			if h.cancel != nil {
+				h.cancel()
 			}
 		}
 		<-allDone
@@ -471,6 +520,16 @@ func (d *Dispatcher) QueueLen() int {
 
 // Enqueue 非阻塞按目标渠道拆路压入各自独立有界队列；单渠道慢/故障绝不阻塞其他健康渠道。
 func (d *Dispatcher) Enqueue(msg domain.NotificationMessage) error {
+	type fullDrop struct {
+		key  string
+		qLen int
+		qCap int
+	}
+	var (
+		enqueued  int
+		fullDrops []fullDrop
+		logger    *slog.Logger
+	)
 	d.mu.Lock()
 	if d.closed {
 		d.mu.Unlock()
@@ -488,28 +547,33 @@ func (d *Dispatcher) Enqueue(msg domain.NotificationMessage) error {
 		d.mu.Unlock()
 		return nil
 	}
-	queues := make([]*channelWorker, 0, len(targetKeys))
+	logger = d.opts.Logger
+	// 在持锁临界区内执行非阻塞 select 入队，杜绝与 Close/Unregister/ReplaceAllWithMeta 的竞态遗漏
 	for _, k := range targetKeys {
-		queues = append(queues, d.ensureWorkerLocked(k))
-	}
-	d.mu.Unlock()
-
-	enqueued := 0
-	for _, cw := range queues {
+		cw := d.ensureWorkerLocked(k)
 		select {
 		case cw.queue <- queuedTask{msg: msg}:
 			enqueued++
 		default:
-			if logger := d.activeLogger(); logger != nil {
-				logger.Warn("异步通知队列已满，消息被丢弃",
-					"channel", cw.key,
-					"mtype", msg.MType,
-					"title", msg.Title,
-					"queue_len", len(cw.queue),
-					"capacity", cap(cw.queue),
-					"reason", "queue_full",
-				)
-			}
+			fullDrops = append(fullDrops, fullDrop{
+				key:  cw.key,
+				qLen: len(cw.queue),
+				qCap: cap(cw.queue),
+			})
+		}
+	}
+	d.mu.Unlock()
+
+	if logger != nil {
+		for _, fd := range fullDrops {
+			logger.Warn("异步通知队列已满，消息被丢弃",
+				"channel", fd.key,
+				"mtype", msg.MType,
+				"title", msg.Title,
+				"queue_len", fd.qLen,
+				"capacity", fd.qCap,
+				"reason", "queue_full",
+			)
 		}
 	}
 	if enqueued == 0 {
@@ -675,6 +739,9 @@ func (d *Dispatcher) runChannelWorker(ctx context.Context, channelKey string, qu
 		case <-stopCh:
 			// 停机优雅排空：清空当前渠道队列中全部存量消息，直至队空或上层 drainCtx 超时取消 ctx
 			for {
+				if ctx.Err() != nil {
+					return
+				}
 				select {
 				case <-ctx.Done():
 					return

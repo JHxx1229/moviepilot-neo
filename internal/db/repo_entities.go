@@ -657,8 +657,9 @@ func (d *DB) DeleteTransferHistory(ctx context.Context, id int64) error {
 
 // TransferHashState 描述单个种子 download_hash 在 transferhistory 中的汇总状态。
 type TransferHashState struct {
-	Handled   bool
-	Succeeded bool
+	Handled     bool
+	Succeeded   bool
+	HandledSrcs map[string]struct{}
 }
 
 // BatchGetTransferHashStates 一次索引查询批量获取多个 download_hash 的已处理/成功状态，将 JobTransfer 2N 次全表扫描压缩为 1 次索引查找。
@@ -694,27 +695,38 @@ func (d *DB) BatchGetTransferHashStates(ctx context.Context, hashes []string) (m
 			placeholders[i] = "?"
 			args[i] = h
 		}
-		q := `SELECT download_hash, status, COALESCE(errmsg, '') FROM transferhistory WHERE download_hash IN (` + strings.Join(placeholders, ",") + `)`
+		q := `SELECT download_hash, status, COALESCE(errmsg, ''), COALESCE(src, '') FROM transferhistory WHERE download_hash IN (` + strings.Join(placeholders, ",") + `)`
 		rows, err := d.Query(ctx, q, args...)
 		if err != nil {
 			return out, err
 		}
 		for rows.Next() {
-			var dh, errMsg string
+			var dh, errMsg, src string
 			var status bool
-			if err := rows.Scan(&dh, &status, &errMsg); err != nil {
+			if err := rows.Scan(&dh, &status, &errMsg, &src); err != nil {
 				_ = rows.Close()
 				return out, err
 			}
 			key := strings.ToLower(strings.TrimSpace(dh))
 			st := out[key]
+			rowHandled := false
 			if status {
 				st.Succeeded = true
 				st.Handled = true
+				rowHandled = true
 			} else {
 				lowErr := strings.ToLower(errMsg)
 				if !strings.Contains(lowErr, "context canceled") && !strings.Contains(lowErr, "context deadline exceeded") {
 					st.Handled = true
+					rowHandled = true
+				}
+			}
+			if rowHandled {
+				if cleanSrc := strings.TrimSpace(src); cleanSrc != "" {
+					if st.HandledSrcs == nil {
+						st.HandledSrcs = make(map[string]struct{})
+					}
+					st.HandledSrcs[cleanSrc] = struct{}{}
 				}
 			}
 			out[key] = st

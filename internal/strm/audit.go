@@ -454,13 +454,13 @@ type PlayHealthMonitor struct {
 	consecutive     map[string]int
 	pendingOutcomes map[string]domain.StrmPlayOutcomeDelta
 	healing         map[string]bool
+	flusherStarted  bool
 	closed          bool
 
 	flushCh   chan struct{}
 	stopCh    chan struct{}
 	bgCtx     context.Context
 	bgCancel  context.CancelFunc
-	startOnce sync.Once
 	closeOnce sync.Once
 	wg        sync.WaitGroup
 }
@@ -493,36 +493,35 @@ func NewPlayHealthMonitor(writer *Writer, store domain.StrmMetaStore, checker Cl
 	}
 }
 
-func (h *PlayHealthMonitor) ensureFlusherStarted() {
-	if h == nil {
+func (h *PlayHealthMonitor) ensureFlusherStartedLocked() {
+	if h == nil || h.flusherStarted || h.closed {
 		return
 	}
-	h.startOnce.Do(func() {
-		interval := h.flushInterval
-		if interval <= 0 {
-			interval = 3 * time.Second
-		}
-		h.wg.Add(1)
-		go func() {
-			defer h.wg.Done()
-			ticker := time.NewTicker(interval)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-h.stopCh:
-					return
-				case <-h.flushCh:
-					flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-					_ = h.Flush(flushCtx)
-					cancel()
-				case <-ticker.C:
-					flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-					_ = h.Flush(flushCtx)
-					cancel()
-				}
+	h.flusherStarted = true
+	interval := h.flushInterval
+	if interval <= 0 {
+		interval = 3 * time.Second
+	}
+	h.wg.Add(1)
+	go func() {
+		defer h.wg.Done()
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-h.stopCh:
+				return
+			case <-h.flushCh:
+				flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				_ = h.Flush(flushCtx)
+				cancel()
+			case <-ticker.C:
+				flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				_ = h.Flush(flushCtx)
+				cancel()
 			}
-		}()
-	})
+		}
+	}()
 }
 
 // RecordOutcomeAsync 非阻塞记录播放成功/失败统计：计数先入内存缓冲定时批量刷库，
@@ -564,13 +563,16 @@ func (h *PlayHealthMonitor) RecordOutcomeAsync(strmPath string, ok bool) {
 		d.LastPlayAt = now
 		h.pendingOutcomes[strmPath] = d
 		needFlush = len(h.pendingOutcomes) >= 64
+		h.ensureFlusherStartedLocked()
+		if needHeal {
+			h.wg.Add(1)
+		}
 	}
 	h.mu.Unlock()
 
 	if isClosed {
 		return
 	}
-	h.ensureFlusherStarted()
 	if needFlush {
 		select {
 		case h.flushCh <- struct{}{}:
@@ -583,6 +585,7 @@ func (h *PlayHealthMonitor) RecordOutcomeAsync(strmPath string, ok bool) {
 	}
 	if needHeal {
 		go func(target string) {
+			defer h.wg.Done()
 			defer func() {
 				h.mu.Lock()
 				delete(h.healing, target)
@@ -599,7 +602,31 @@ func (h *PlayHealthMonitor) RecordOutcomeAsync(strmPath string, ok bool) {
 	}
 }
 
-// Flush 将内存中累积的播放成功/失败计数批量落盘至存储层。
+func (h *PlayHealthMonitor) restorePendingDeltas(deltas []domain.StrmPlayOutcomeDelta) {
+	if len(deltas) == 0 {
+		return
+	}
+	h.mu.Lock()
+	if h.pendingOutcomes == nil {
+		h.pendingOutcomes = make(map[string]domain.StrmPlayOutcomeDelta, len(deltas))
+	}
+	for _, d := range deltas {
+		if d.StrmPath == "" || (d.OKDelta == 0 && d.FailDelta == 0) {
+			continue
+		}
+		cur := h.pendingOutcomes[d.StrmPath]
+		cur.StrmPath = d.StrmPath
+		cur.OKDelta += d.OKDelta
+		cur.FailDelta += d.FailDelta
+		if d.LastPlayAt.After(cur.LastPlayAt) {
+			cur.LastPlayAt = d.LastPlayAt
+		}
+		h.pendingOutcomes[d.StrmPath] = cur
+	}
+	h.mu.Unlock()
+}
+
+// Flush 将内存中累积的播放成功/失败计数批量落盘至存储层；若遇瞬时写库失败则回滚增量待下次重试。
 func (h *PlayHealthMonitor) Flush(ctx context.Context) error {
 	if h == nil || h.store == nil {
 		return nil
@@ -617,25 +644,47 @@ func (h *PlayHealthMonitor) Flush(ctx context.Context) error {
 	h.mu.Unlock()
 
 	if batchStore, ok := h.store.(batchPlayOutcomeStore); ok {
-		return batchStore.RecordStrmPlayOutcomesBatch(ctx, deltas)
+		if err := batchStore.RecordStrmPlayOutcomesBatch(ctx, deltas); err != nil {
+			h.restorePendingDeltas(deltas)
+			return err
+		}
+		return nil
 	}
-	var firstErr error
+	var (
+		firstErr error
+		failed   []domain.StrmPlayOutcomeDelta
+	)
 	for _, d := range deltas {
+		var rem domain.StrmPlayOutcomeDelta
+		rem.StrmPath = d.StrmPath
+		rem.LastPlayAt = d.LastPlayAt
 		for i := int64(0); i < d.OKDelta; i++ {
-			if err := h.store.RecordStrmPlayOutcome(ctx, d.StrmPath, true); err != nil && firstErr == nil {
-				firstErr = err
+			if err := h.store.RecordStrmPlayOutcome(ctx, d.StrmPath, true); err != nil {
+				rem.OKDelta++
+				if firstErr == nil {
+					firstErr = err
+				}
 			}
 		}
 		for i := int64(0); i < d.FailDelta; i++ {
-			if err := h.store.RecordStrmPlayOutcome(ctx, d.StrmPath, false); err != nil && firstErr == nil {
-				firstErr = err
+			if err := h.store.RecordStrmPlayOutcome(ctx, d.StrmPath, false); err != nil {
+				rem.FailDelta++
+				if firstErr == nil {
+					firstErr = err
+				}
 			}
 		}
+		if rem.OKDelta > 0 || rem.FailDelta > 0 {
+			failed = append(failed, rem)
+		}
+	}
+	if len(failed) > 0 {
+		h.restorePendingDeltas(failed)
 	}
 	return firstErr
 }
 
-// Close 停止后台刷盘协程并将剩余缓冲播放计数同步落盘。
+// Close 停止后台刷盘与自愈协程并将剩余缓冲播放计数同步落盘。
 func (h *PlayHealthMonitor) Close(ctx context.Context) error {
 	if h == nil {
 		return nil

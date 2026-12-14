@@ -418,17 +418,33 @@ func (g *Generator) scanSingleMapping(ctx context.Context, m SyncMapping, mode G
 	miBatcher, canBatchMI := any(g.store).(strmMediaInfoPendingBatcher)
 	const dbFlushBatch = 500
 	pendingStrms := make([]*domain.StrmRecord, 0, dbFlushBatch)
+	pendingNotifies := make([]*domain.StrmRecord, 0, dbFlushBatch)
 	pendingMIs := make([]*domain.StrmMediaInfo, 0, dbFlushBatch)
 	flushDBBatches := func() {
+		if len(pendingStrms) == 0 && len(pendingMIs) == 0 && len(pendingNotifies) == 0 {
+			return
+		}
+		flushCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		dbOK := true
 		if len(pendingStrms) > 0 && canBatchStrm {
-			if err := strmBatcher.UpsertStrmRecordsBatch(ctx, pendingStrms); err != nil {
+			if err := strmBatcher.UpsertStrmRecordsBatch(flushCtx, pendingStrms); err != nil {
 				g.recordError(err)
+				dbOK = false
 			}
 			pendingStrms = pendingStrms[:0]
 		}
 		if len(pendingMIs) > 0 && canBatchMI {
-			_ = miBatcher.EnsurePendingStrmMediaInfoBatch(ctx, pendingMIs)
+			_ = miBatcher.EnsurePendingStrmMediaInfoBatch(flushCtx, pendingMIs)
 			pendingMIs = pendingMIs[:0]
+		}
+		if len(pendingNotifies) > 0 {
+			if dbOK {
+				for _, rec := range pendingNotifies {
+					g.writer.NotifyWritten(flushCtx, rec, "")
+				}
+			}
+			pendingNotifies = pendingNotifies[:0]
 		}
 	}
 
@@ -505,7 +521,7 @@ func (g *Generator) scanSingleMapping(ctx context.Context, m SyncMapping, mode G
 			if strings.HasPrefix(ch.Name, ".") || !IsSupportedStrmVideoExt(ch.Name) {
 				continue
 			}
-			strmOut, strmRec, miPending, werr := g.writeEntryStrmBatched(ctx, slug, ch, cloudRoot, strmRoot, proj, mode, "", canBatchStrm, canBatchMI)
+			strmOut, strmRec, notifyRec, miPending, werr := g.writeEntryStrmBatched(ctx, slug, ch, cloudRoot, strmRoot, proj, mode, "", canBatchStrm, canBatchMI)
 			if werr != nil {
 				g.recordError(werr)
 				continue
@@ -513,6 +529,9 @@ func (g *Generator) scanSingleMapping(ctx context.Context, m SyncMapping, mode G
 			generatedStrms[filepath.Clean(strmOut)] = true
 			if strmRec != nil {
 				pendingStrms = append(pendingStrms, strmRec)
+			}
+			if notifyRec != nil {
+				pendingNotifies = append(pendingNotifies, notifyRec)
 			}
 			if miPending != nil {
 				pendingMIs = append(pendingMIs, miPending)
@@ -558,7 +577,7 @@ func (g *Generator) writeEntryStrm(
 	mode GenerateMode,
 	overrideSubRel string,
 ) (string, error) {
-	out, _, _, err := g.writeEntryStrmBatched(ctx, slug, ch, cloudRoot, strmRoot, proj, mode, overrideSubRel, false, false)
+	out, _, _, _, err := g.writeEntryStrmBatched(ctx, slug, ch, cloudRoot, strmRoot, proj, mode, overrideSubRel, false, false)
 	return out, err
 }
 
@@ -572,7 +591,7 @@ func (g *Generator) writeEntryStrmBatched(
 	overrideSubRel string,
 	batchStrm bool,
 	batchMI bool,
-) (string, *domain.StrmRecord, *domain.StrmMediaInfo, error) {
+) (string, *domain.StrmRecord, *domain.StrmRecord, *domain.StrmMediaInfo, error) {
 	subRel := overrideSubRel
 	if subRel == "" {
 		if cloudRoot == "/" {
@@ -583,7 +602,7 @@ func (g *Generator) writeEntryStrmBatched(
 	}
 	subMediaRel, err := domain.NewMediaRelPath(subRel)
 	if err != nil {
-		return "", nil, nil, err
+		return "", nil, nil, nil, err
 	}
 	mediaRelStr := subMediaRel.String()
 	if overrideSubRel == "" {
@@ -593,7 +612,7 @@ func (g *Generator) writeEntryStrmBatched(
 	}
 	mediaRel, err := domain.NewMediaRelPath(mediaRelStr)
 	if err != nil {
-		return "", nil, nil, err
+		return "", nil, nil, nil, err
 	}
 	targetStrm := filepath.Join(strmRoot, filepath.FromSlash(subMediaRel.WithStrmExt().String()))
 	_, existedBefore := os.Stat(targetStrm)
@@ -614,7 +633,7 @@ func (g *Generator) writeEntryStrmBatched(
 		SkipDBWrite:    batchStrm,
 	})
 	if err != nil {
-		return "", nil, nil, err
+		return "", nil, nil, nil, err
 	}
 
 	g.mu.Lock()
@@ -628,8 +647,12 @@ func (g *Generator) writeEntryStrmBatched(
 	g.mu.Unlock()
 
 	var pendingRec *domain.StrmRecord
+	var notifyRec *domain.StrmRecord
 	if batchStrm {
 		pendingRec = res.Record
+		if !res.Unchanged {
+			notifyRec = res.Record
+		}
 	}
 
 	// 若尚未存在 ready MediaInfo 缓存，标记 pending 待 P2 后台探测队列补全
@@ -661,5 +684,5 @@ func (g *Generator) writeEntryStrmBatched(
 			}
 		}
 	}
-	return res.StrmPath, pendingRec, pendingMI, nil
+	return res.StrmPath, pendingRec, notifyRec, pendingMI, nil
 }

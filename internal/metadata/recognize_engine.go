@@ -90,6 +90,9 @@ func (a *Aggregator) ClearRecognizeCache() {
 	if a.tmdb != nil {
 		a.tmdb.ClearCache()
 	}
+	if a.douban != nil {
+		a.douban.ClearCache()
+	}
 }
 
 // normRecognizeTitle 归一化识别查询片名（剥离字幕组方括号与明确集号后缀后做繁简/大小写/标点归一），

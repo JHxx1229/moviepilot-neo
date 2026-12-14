@@ -263,7 +263,9 @@ func (s *Scheduler) Register(cfg JobConfig) error {
 		existing.provider = provider
 		existing.logScope = cfg.LogScope
 		existing.trigger = cfg.Trigger
-		existing.timeout = cfg.Timeout
+		if cfg.Timeout != 0 {
+			existing.timeout = cfg.Timeout
+		}
 		existing.fn = cfg.Fn
 		existing.nextRun = nextRun
 		existing.progress.Name = name

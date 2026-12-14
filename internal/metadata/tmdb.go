@@ -1527,9 +1527,7 @@ func (c *TMDBClient) SearchWithLang(ctx context.Context, query string, mediaType
 	}
 	cacheKey := fmt.Sprintf("%s|%s|%s|%d|%s", endpoint, strings.ToLower(kw), yearVal, page, strings.ToLower(lang))
 	if cached, ok := c.searchCache.get(cacheKey); ok {
-		out := make([]DiscoverItem, len(cached))
-		copy(out, cached)
-		return out, nil
+		return cloneDiscoverItems(cached), nil
 	}
 
 	resItems, err := c.searchSF.Do(ctx, cacheKey, func(callCtx context.Context) ([]DiscoverItem, error) {
@@ -1557,9 +1555,7 @@ func (c *TMDBClient) SearchWithLang(ctx context.Context, query string, mediaType
 	if err != nil {
 		return nil, err
 	}
-	out := make([]DiscoverItem, len(resItems))
-	copy(out, resItems)
-	return out, nil
+	return cloneDiscoverItems(resItems), nil
 }
 
 // Discover 按筛选参数发现电影或剧集。
