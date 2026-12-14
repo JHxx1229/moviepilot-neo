@@ -194,6 +194,9 @@ func TestPlexLongestPrefixPartialRefresh(t *testing.T) {
 	if err := mgr.ScheduleRefresh(context.Background(), "plex-main", "/media/movies_4k/Avatar/Avatar.mkv", domain.MediaTypeMovie); err != nil {
 		t.Fatal(err)
 	}
+	if err := mgr.FlushRefreshes(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 
 	mu.Lock()
 	defer mu.Unlock()

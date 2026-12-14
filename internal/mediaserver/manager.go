@@ -178,8 +178,7 @@ func (m *Manager) ListUsers(ctx context.Context, serverName string) ([]domain.Me
 }
 
 // ScheduleRefresh 实现 domain.MediaServerRefresher.ScheduleRefresh：
-// - Emby / Jellyfin：进入 30s 路径防抖批量局部刷新队列；
-// - Plex：直接触发最长前缀匹配 /library/sections/{id}/refresh?path=... 精准局部刷新；
+// - Emby / Jellyfin / Plex 统一进入异步路径防抖批量局部刷新队列（Plex 刷盘时执行最长前缀匹配），绝不在整理/写 STRM 主路径上同步阻塞发 HTTP；
 // - 若 serverName 为空，则向全部已注册媒体服分别调度。
 func (m *Manager) ScheduleRefresh(ctx context.Context, serverName string, targetPath string, _ domain.MediaType) error {
 	m.mu.RLock()
@@ -199,41 +198,20 @@ func (m *Manager) ScheduleRefresh(ctx context.Context, serverName string, target
 		return ErrServerNotFound
 	}
 
-	var firstErr error
 	logger := m.activeLogger()
 	for _, cli := range targets {
 		cfg := cli.Config()
 		mappedPath := MapLocalPathToServer(targetPath, cfg.PathMappings)
-		if cfg.Type == ServerTypePlex {
-			startAt := time.Now()
-			err := cli.RefreshByPaths(ctx, []string{mappedPath})
-			elapsedMs := time.Since(startAt).Milliseconds()
-			if err != nil {
-				if logger != nil {
-					logger.WarnContext(ctx, fmt.Sprintf("Plex[%s]局部刷新失败", cfg.Name),
-						"server", cfg.Name, "type", cfg.Type, "count", 1, "paths", []string{mappedPath},
-						"span_ms", elapsedMs, "error", err.Error())
-				}
-				if firstErr == nil {
-					firstErr = err
-				}
-			} else if logger != nil {
-				logger.InfoContext(ctx, fmt.Sprintf("Plex[%s]精准局部刷新完成", cfg.Name),
-					"server", cfg.Name, "type", cfg.Type, "count", 1, "paths", []string{mappedPath},
-					"span_ms", elapsedMs)
-			}
-			continue
-		}
 		m.debouncer.Add(cfg.Name, mappedPath)
 		if logger != nil {
-			logger.DebugContext(ctx, fmt.Sprintf("媒体服[%s]路径已进入 30s 防抖局部刷新队列", cfg.Name),
+			logger.DebugContext(ctx, fmt.Sprintf("媒体服[%s]路径已进入防抖局部刷新队列", cfg.Name),
 				"server", cfg.Name, "type", cfg.Type, "path", mappedPath)
 		}
 	}
-	return firstErr
+	return nil
 }
 
-// FlushRefreshes 立即排空所有 Emby/Jellyfin 防抖待刷队列。
+// FlushRefreshes 立即排空所有媒体服防抖待刷队列。
 func (m *Manager) FlushRefreshes(ctx context.Context) error {
 	return m.debouncer.FlushAll(ctx)
 }

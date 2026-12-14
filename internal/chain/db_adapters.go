@@ -720,6 +720,64 @@ func (r *DBSubscribeRepository) IsDownloadBlacklisted(ctx context.Context, finge
 	return now.UTC().Before(until.UTC()), nil
 }
 
+// BatchIsDownloadBlacklisted 批量校验一批种子指纹是否处于 downloadfailure 坏种冷却黑名单，消除候选循环内的 N+1 查询。
+func (r *DBSubscribeRepository) BatchIsDownloadBlacklisted(ctx context.Context, fingerprints []string, now time.Time) (map[string]bool, error) {
+	out := make(map[string]bool)
+	if r == nil || r.db == nil || len(fingerprints) == 0 {
+		return out, nil
+	}
+	unique := make([]string, 0, len(fingerprints))
+	seen := make(map[string]struct{}, len(fingerprints))
+	for _, raw := range fingerprints {
+		fp := strings.ToLower(strings.TrimSpace(raw))
+		if fp == "" {
+			continue
+		}
+		if _, dup := seen[fp]; dup {
+			continue
+		}
+		seen[fp] = struct{}{}
+		unique = append(unique, fp)
+	}
+	if len(unique) == 0 {
+		return out, nil
+	}
+	nowUTC := now.UTC()
+	const chunkSize = 400
+	for start := 0; start < len(unique); start += chunkSize {
+		end := start + chunkSize
+		if end > len(unique) {
+			end = len(unique)
+		}
+		chunk := unique[start:end]
+		placeholders := strings.Repeat("?,", len(chunk))
+		placeholders = placeholders[:len(placeholders)-1]
+		args := make([]any, len(chunk))
+		for i, fp := range chunk {
+			args[i] = fp
+		}
+		rows, err := r.db.Query(ctx, `SELECT fingerprint, next_retry_at FROM downloadfailure WHERE fingerprint IN (`+placeholders+`)`, args...)
+		if err != nil {
+			return out, err
+		}
+		for rows.Next() {
+			var fp string
+			var nextRetry sql.NullString
+			if serr := rows.Scan(&fp, &nextRetry); serr != nil {
+				continue
+			}
+			if !nextRetry.Valid || strings.TrimSpace(nextRetry.String) == "" {
+				continue
+			}
+			if until, ok := parseDownloadFailureTime(nextRetry.String); ok && nowUTC.Before(until.UTC()) {
+				out[strings.ToLower(strings.TrimSpace(fp))] = true
+			}
+		}
+		_ = rows.Close()
+	}
+	return out, nil
+}
+
 // HasDownloadOrTransferHashForOtherTMDB 检查指定 info_hash 是否已被另一个不同 TMDBID 的作品下载或入库占用，避免跨代翻拍冲突。
 func (r *DBSubscribeRepository) HasDownloadOrTransferHashForOtherTMDB(ctx context.Context, infoHash string, tmdbID int, _ domain.MediaType) (bool, int, error) {
 	if r == nil {

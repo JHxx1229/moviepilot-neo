@@ -20,12 +20,16 @@ import (
 )
 
 var (
-	reIMDBExact      = regexp.MustCompile(`^tt\d+$`)
-	reFileSizeNum    = regexp.MustCompile(`(?i)([\d,.]+)\s*(tb|tib|gb|gib|mb|mib|kb|kib|b)?`)
-	reStrictFileSize = regexp.MustCompile(`(?i)^\s*([\d,.]+)\s*(tb|tib|gb|gib|mb|mib|kb|kib)\s*$`)
-	reFirstInt       = regexp.MustCompile(`\d+`)
-	reStdDatePrefix  = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?)?`)
-	reInlineLimit    = regexp.MustCompile(`(?:限时|限時|剩余时间|剩餘時間)\s*[:：]?\s*([0-9]+\s*[天日时時分秒dhms]+(?:\s*[0-9]+\s*[天日时時分秒dhms]+)*)`)
+	reIMDBExact           = regexp.MustCompile(`^tt\d+$`)
+	reIMDbTT              = regexp.MustCompile(`tt\d+`)
+	reDetailIDFallback    = regexp.MustCompile(`(?:details\.php\?id=|/t/)(\d+)`)
+	reDatePrefixYMD       = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}`)
+	reFileSizeNum         = regexp.MustCompile(`(?i)([\d,.]+)\s*(tb|tib|gb|gib|mb|mib|kb|kib|b)?`)
+	reStrictFileSize      = regexp.MustCompile(`(?i)^\s*([\d,.]+)\s*(tb|tib|gb|gib|mb|mib|kb|kib)\s*$`)
+	reFirstInt            = regexp.MustCompile(`\d+`)
+	reStdDatePrefix       = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?)?`)
+	reInlineLimit         = regexp.MustCompile(`(?:限时|限時|剩余时间|剩餘時間)\s*[:：]?\s*([0-9]+\s*[天日时時分秒dhms]+(?:\s*[0-9]+\s*[天日时時分秒dhms]+)*)`)
+	invisibleCharReplacer = strings.NewReplacer("\u00ad", "", "\u200b", "", "\u200c", "", "\u200d", "", "\ufeff", "")
 )
 
 // HTMLSpider 实现声明式 CSS 选择器 + 模板渲染的通用站点爬虫（兼容 NexusPHP / Unit3D / HDWinG 等）。
@@ -373,7 +377,7 @@ func (s *HTMLSpider) ParseHTML(htmlBody string, browseMode bool) ([]domain.Torre
 		freeDateDiff := extractSemanticPromoRemaining(row)
 		hr := false
 		if hrCfg, ok := fields["hr"]; ok && hrCfg.Selector != "" {
-			hr = len(queryAllCSS(row, hrCfg.Selector)) > 0
+			hr = hasCSS(row, hrCfg.Selector)
 		}
 
 		sizeBytes := ParseFileSizeBytes(sizeStr)
@@ -429,6 +433,21 @@ func (s *HTMLSpider) ParseHTML(htmlBody string, browseMode bool) ([]domain.Torre
 	return out, nil
 }
 
+var spiderFieldTemplateCache sync.Map
+
+func compileSpiderFieldTemplate(raw string) (*pongo2.Template, bool) {
+	if cached, ok := spiderFieldTemplateCache.Load(raw); ok {
+		tpl, ok2 := cached.(*pongo2.Template)
+		return tpl, ok2 && tpl != nil
+	}
+	tpl, err := pongo2.FromString(raw)
+	if err != nil {
+		return nil, false
+	}
+	spiderFieldTemplateCache.Store(raw, tpl)
+	return tpl, true
+}
+
 func extractFieldValue(root *html.Node, fields map[string]FieldConfig, key string) string {
 	cfg, ok := fields[key]
 	if !ok {
@@ -437,9 +456,7 @@ func extractFieldValue(root *html.Node, fields map[string]FieldConfig, key strin
 	var val string
 	sel := firstNonEmpty(cfg.Selector, cfg.Selectors)
 	if sel != "" {
-		matched := queryAllCSS(root, sel)
-		if len(matched) > 0 {
-			n := matched[0]
+		if n := queryFirstCSS(root, sel); n != nil {
 			if cfg.Attribute != "" {
 				val = getAttr(n, cfg.Attribute)
 			} else {
@@ -457,7 +474,7 @@ func extractFieldValue(root *html.Node, fields map[string]FieldConfig, key strin
 				ctxFields[fk] = extractFieldValue(root, fields, fk)
 			}
 		}
-		if tpl, err := pongo2.FromString(cfg.Text); err == nil {
+		if tpl, ok := compileSpiderFieldTemplate(cfg.Text); ok {
 			if rendered, rerr := tpl.Execute(pongo2.Context{"fields": ctxFields}); rerr == nil {
 				val = rendered
 			}
@@ -547,7 +564,7 @@ func evalCaseFactor(row *html.Node, cfg FieldConfig, defVal float64) float64 {
 			fallback = fVal
 			continue
 		}
-		if len(queryAllCSS(row, sel)) > 0 {
+		if hasCSS(row, sel) {
 			return fVal
 		}
 	}
@@ -629,11 +646,50 @@ func formatVolumeFactorLabel(dl, ul float64) string {
 	}
 }
 
+// containsFoldASCII 零分配判断 haystack 是否包含 ASCII 小写子串 needleLower（大小写不敏感）。
+func containsFoldASCII(haystack, needleLower string) bool {
+	nLen := len(needleLower)
+	if nLen == 0 {
+		return true
+	}
+	if len(haystack) < nLen {
+		return false
+	}
+	firstLow := needleLower[0]
+	firstUp := firstLow
+	if firstLow >= 'a' && firstLow <= 'z' {
+		firstUp = firstLow - ('a' - 'A')
+	}
+	limit := len(haystack) - nLen
+	for i := 0; i <= limit; i++ {
+		c := haystack[i]
+		if c != firstLow && c != firstUp {
+			continue
+		}
+		matched := true
+		for j := 1; j < nLen; j++ {
+			hc := haystack[i+j]
+			if hc >= 'A' && hc <= 'Z' {
+				hc += 'a' - 'A'
+			}
+			if hc != needleLower[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
 func looksLikeLoginRedirect(htmlBody string) bool {
-	lower := strings.ToLower(htmlBody)
-	return (strings.Contains(lower, `action="takelogin.php"`) ||
-		strings.Contains(lower, `name="username"`) && strings.Contains(lower, `name="password"`)) &&
-		!strings.Contains(lower, "torrents.php")
+	if htmlBody == "" || containsFoldASCII(htmlBody, "torrents.php") {
+		return false
+	}
+	return containsFoldASCII(htmlBody, `action="takelogin.php"`) ||
+		(containsFoldASCII(htmlBody, `name="username"`) && containsFoldASCII(htmlBody, `name="password"`))
 }
 
 var (
@@ -706,7 +762,7 @@ func extractNexusSemanticSubtitleAndLabels(row *html.Node, title string) (string
 		embeddedCells = queryAllCSS(row, "td.embedded")
 	}
 	for _, td := range embeddedCells {
-		if len(queryAllCSS(td, `a[href*="details.php"]`)) > 0 || len(queryAllCSS(td, `a[href*="/t/"]`)) > 0 {
+		if hasCSS(td, `a[href*="details.php"], a[href*="/t/"]`) {
 			titleCell = td
 			break
 		}
@@ -741,8 +797,7 @@ func extractNexusSemanticSubtitleAndLabels(row *html.Node, title string) (string
 	}
 
 	// 3. 专门处理春天等现代 NexusPHP 的 `<div class="torrent-smalldescr">`：跳过标签与图标子元素，提取真正副标题文本
-	if smallDescrs := queryAllCSS(titleCell, `div.torrent-smalldescr`); len(smallDescrs) > 0 {
-		sd := smallDescrs[0]
+	if sd := queryFirstCSS(titleCell, `div.torrent-smalldescr`); sd != nil {
 		var sdBuf strings.Builder
 		for c := sd.FirstChild; c != nil; c = c.NextSibling {
 			if c.Type == html.TextNode {
@@ -865,8 +920,7 @@ func stripInvisibleChars(s string) string {
 	if s == "" {
 		return ""
 	}
-	r := strings.NewReplacer("\u00ad", "", "\u200b", "", "\u200c", "", "\u200d", "", "\ufeff", "")
-	return normalizeInlineWhitespace(r.Replace(s))
+	return normalizeInlineWhitespace(invisibleCharReplacer.Replace(s))
 }
 
 // sanitizeLabelsAndDescPrefix 去除被外层容器拼合出来的复合假标签（如观众站 "官方中字官字组DIY"），
@@ -966,52 +1020,89 @@ func extractSemanticCategory(row *html.Node) string {
 	return ""
 }
 
-// detectSemanticVolumeFactor 针对现代 NexusPHP（如春天 torrent-pro-*）与 U2（span.halfdown/free/twoupfree 等）提供精准促销因子兜底识别。
+// detectSemanticVolumeFactor 针对现代 NexusPHP（如春天 torrent-pro-*）与 U2（span.halfdown/free/twoupfree 等）提供单遍精准促销因子兜底识别。
 func detectSemanticVolumeFactor(row *html.Node) (dl, ul float64, ok bool) {
 	if row == nil {
 		return 1.0, 1.0, false
 	}
-	// 1. 现代 NexusPHP 促销徽章类（春天 springsunday 等）
-	for _, el := range queryAllCSS(row, `[class*="torrent-pro-"], img[class*="pro_"], span[class*="pro_"]`) {
-		cls := " " + strings.ToLower(getAttr(el, "class")) + " "
-		switch {
-		case strings.Contains(cls, "torrent-pro-twoupfree") || strings.Contains(cls, "pro_free2up"):
-			return 0.0, 2.0, true
-		case strings.Contains(cls, "torrent-pro-free") || strings.Contains(cls, "pro_free"):
-			return 0.0, 1.0, true
-		case strings.Contains(cls, "torrent-pro-twouphalfdown") || strings.Contains(cls, "pro_50pctdown2up"):
-			return 0.5, 2.0, true
-		case strings.Contains(cls, "torrent-pro-halfdown") || strings.Contains(cls, "pro_50pctdown"):
-			return 0.5, 1.0, true
-		case strings.Contains(cls, "torrent-pro-thirtypercent") || strings.Contains(cls, "pro_30pctdown"):
-			return 0.3, 1.0, true
-		case strings.Contains(cls, "torrent-pro-twoup") || strings.Contains(cls, "pro_2up"):
-			return 1.0, 2.0, true
+	var (
+		u2DL, u2UL float64
+		u2Found    bool
+	)
+	var walk func(n *html.Node, inTorrentName bool) bool
+	walk = func(n *html.Node, inTorrentName bool) bool {
+		if n == nil {
+			return false
 		}
-	}
-	// 2. U2 动漫花园等在 table.torrentname 内使用 <span class="free|twoupfree|halfdown|thirtypercent|twoup|twouphalfdown">
-	for _, el := range queryAllCSS(row, `table.torrentname span`) {
-		cls := strings.ToLower(strings.TrimSpace(getAttr(el, "class")))
-		if cls == "" {
-			continue
-		}
-		tokens := strings.Fields(cls)
-		for _, tok := range tokens {
-			switch tok {
-			case "twoupfree", "free2up":
-				return 0.0, 2.0, true
-			case "free":
-				return 0.0, 1.0, true
-			case "twouphalfdown", "halfdown2up":
-				return 0.5, 2.0, true
-			case "halfdown":
-				return 0.5, 1.0, true
-			case "thirtypercent", "30pctdown":
-				return 0.3, 1.0, true
-			case "twoup":
-				return 1.0, 2.0, true
+		nextInTN := inTorrentName
+		if n != row && n.Type == html.ElementNode {
+			clsRaw := getAttr(n, "class")
+			if clsRaw != "" {
+				if strings.EqualFold(n.Data, "table") && hasHTMLClass(clsRaw, "torrentname") {
+					nextInTN = true
+				}
+				// 1. 现代 NexusPHP 促销徽章类（春天 springsunday 等）
+				isProNode := containsFoldASCII(clsRaw, "torrent-pro-") ||
+					((strings.EqualFold(n.Data, "img") || strings.EqualFold(n.Data, "span")) && containsFoldASCII(clsRaw, "pro_"))
+				if isProNode {
+					switch {
+					case containsFoldASCII(clsRaw, "torrent-pro-twoupfree") || containsFoldASCII(clsRaw, "pro_free2up"):
+						dl, ul, ok = 0.0, 2.0, true
+						return true
+					case containsFoldASCII(clsRaw, "torrent-pro-free") || containsFoldASCII(clsRaw, "pro_free"):
+						dl, ul, ok = 0.0, 1.0, true
+						return true
+					case containsFoldASCII(clsRaw, "torrent-pro-twouphalfdown") || containsFoldASCII(clsRaw, "pro_50pctdown2up"):
+						dl, ul, ok = 0.5, 2.0, true
+						return true
+					case containsFoldASCII(clsRaw, "torrent-pro-halfdown") || containsFoldASCII(clsRaw, "pro_50pctdown"):
+						dl, ul, ok = 0.5, 1.0, true
+						return true
+					case containsFoldASCII(clsRaw, "torrent-pro-thirtypercent") || containsFoldASCII(clsRaw, "pro_30pctdown"):
+						dl, ul, ok = 0.3, 1.0, true
+						return true
+					case containsFoldASCII(clsRaw, "torrent-pro-twoup") || containsFoldASCII(clsRaw, "pro_2up"):
+						dl, ul, ok = 1.0, 2.0, true
+						return true
+					}
+				}
+				// 2. U2 动漫花园等在 table.torrentname 内使用 <span class="free|twoupfree|halfdown|thirtypercent|twoup|twouphalfdown">
+				if !u2Found && inTorrentName && strings.EqualFold(n.Data, "span") {
+					cls := strings.ToLower(strings.TrimSpace(clsRaw))
+					for _, tok := range strings.Fields(cls) {
+						switch tok {
+						case "twoupfree", "free2up":
+							u2DL, u2UL, u2Found = 0.0, 2.0, true
+						case "free":
+							u2DL, u2UL, u2Found = 0.0, 1.0, true
+						case "twouphalfdown", "halfdown2up":
+							u2DL, u2UL, u2Found = 0.5, 2.0, true
+						case "halfdown":
+							u2DL, u2UL, u2Found = 0.5, 1.0, true
+						case "thirtypercent", "30pctdown":
+							u2DL, u2UL, u2Found = 0.3, 1.0, true
+						case "twoup":
+							u2DL, u2UL, u2Found = 1.0, 2.0, true
+						}
+						if u2Found {
+							break
+						}
+					}
+				}
 			}
 		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			if walk(c, nextInTN) {
+				return true
+			}
+		}
+		return false
+	}
+	if walk(row, false) {
+		return dl, ul, ok
+	}
+	if u2Found {
+		return u2DL, u2UL, true
 	}
 	return 1.0, 1.0, false
 }
@@ -1135,22 +1226,81 @@ func resolveRelURL(base, href string) string {
 
 // ---------- 纯 Go 轻量 CSS 选择器引擎（基于 golang.org/x/net/html，支持 :has/:contains/:nth-child） ----------
 
-func queryAllCSS(root *html.Node, selectorGroup string) []*html.Node {
-	if root == nil || strings.TrimSpace(selectorGroup) == "" {
+type compiledSelectorGroup [][]selectorStep
+
+const maxCompiledCSSCacheEntries = 4096
+
+var cssSelectorCache = struct {
+	mu    sync.RWMutex
+	items map[string]compiledSelectorGroup
+	order []string
+}{
+	items: make(map[string]compiledSelectorGroup, 256),
+}
+
+func compileSelectorGroup(selectorGroup string) compiledSelectorGroup {
+	key := strings.TrimSpace(selectorGroup)
+	if key == "" {
 		return nil
 	}
-	groups := splitTopLevel(selectorGroup, ',')
-	var results []*html.Node
-	seen := make(map[*html.Node]struct{})
+	cssSelectorCache.mu.RLock()
+	if cached, ok := cssSelectorCache.items[key]; ok {
+		cssSelectorCache.mu.RUnlock()
+		return cached
+	}
+	cssSelectorCache.mu.RUnlock()
+
+	groups := splitTopLevel(key, ',')
+	compiled := make(compiledSelectorGroup, 0, len(groups))
 	for _, grp := range groups {
 		grp = strings.TrimSpace(grp)
 		if grp == "" {
 			continue
 		}
-		chain := parseSelectorChain(grp)
-		if len(chain) == 0 {
-			continue
+		if chain := parseSelectorChain(grp); len(chain) > 0 {
+			compiled = append(compiled, chain)
 		}
+	}
+
+	cssSelectorCache.mu.Lock()
+	if existing, ok := cssSelectorCache.items[key]; ok {
+		cssSelectorCache.mu.Unlock()
+		return existing
+	}
+	if len(cssSelectorCache.items) >= maxCompiledCSSCacheEntries && len(cssSelectorCache.order) > 0 {
+		evict := cssSelectorCache.order[0]
+		cssSelectorCache.order = cssSelectorCache.order[1:]
+		delete(cssSelectorCache.items, evict)
+	}
+	cssSelectorCache.items[key] = compiled
+	cssSelectorCache.order = append(cssSelectorCache.order, key)
+	cssSelectorCache.mu.Unlock()
+	return compiled
+}
+
+func queryAllCSS(root *html.Node, selectorGroup string) []*html.Node {
+	if root == nil {
+		return nil
+	}
+	groups := compileSelectorGroup(selectorGroup)
+	if len(groups) == 0 {
+		return nil
+	}
+	var results []*html.Node
+	if len(groups) == 1 {
+		chain := groups[0]
+		walkElements(root, func(n *html.Node) {
+			if n == root {
+				return
+			}
+			if matchSelectorChain(n, root, chain) {
+				results = append(results, n)
+			}
+		})
+		return results
+	}
+	seen := make(map[*html.Node]struct{})
+	for _, chain := range groups {
 		walkElements(root, func(n *html.Node) {
 			if n == root {
 				return
@@ -1164,6 +1314,45 @@ func queryAllCSS(root *html.Node, selectorGroup string) []*html.Node {
 		})
 	}
 	return results
+}
+
+func queryFirstCompiledCSS(root *html.Node, groups compiledSelectorGroup) *html.Node {
+	if root == nil || len(groups) == 0 {
+		return nil
+	}
+	for _, chain := range groups {
+		var found *html.Node
+		walkElementsUntil(root, func(n *html.Node) bool {
+			if n == root {
+				return false
+			}
+			if matchSelectorChain(n, root, chain) {
+				found = n
+				return true
+			}
+			return false
+		})
+		if found != nil {
+			return found
+		}
+	}
+	return nil
+}
+
+func queryFirstCSS(root *html.Node, selectorGroup string) *html.Node {
+	if root == nil {
+		return nil
+	}
+	groups := compileSelectorGroup(selectorGroup)
+	return queryFirstCompiledCSS(root, groups)
+}
+
+func hasCSS(root *html.Node, selectorGroup string) bool {
+	return queryFirstCSS(root, selectorGroup) != nil
+}
+
+func hasCompiledCSS(root *html.Node, groups compiledSelectorGroup) bool {
+	return queryFirstCompiledCSS(root, groups) != nil
 }
 
 type selectorStep struct {
@@ -1187,6 +1376,7 @@ type simpleSelector struct {
 	firstChild   bool
 	lastChild    bool
 	hasSub       []string
+	hasCompiled  []compiledSelectorGroup
 	containsText string
 }
 
@@ -1325,6 +1515,18 @@ func parseSimpleSelector(raw string) simpleSelector {
 			case "has":
 				if arg != "" {
 					s.hasSub = append(s.hasSub, arg)
+					subGroups := splitTopLevel(arg, ',')
+					compiledSub := make(compiledSelectorGroup, 0, len(subGroups))
+					for _, sg := range subGroups {
+						sg = strings.TrimSpace(sg)
+						if sg == "" {
+							continue
+						}
+						if subChain := parseSelectorChain(sg); len(subChain) > 0 {
+							compiledSub = append(compiledSub, subChain)
+						}
+					}
+					s.hasCompiled = append(s.hasCompiled, compiledSub)
 				}
 			case "contains":
 				s.containsText = arg
@@ -1430,36 +1632,68 @@ func matchSelectorChain(node, root *html.Node, chain []selectorStep) bool {
 	return matchChainAt(node, root, chain, len(chain)-1)
 }
 
+// matchChainAt 先校验低成本标签/ID/类/属性/兄弟序号，再校验父子/祖先组合器，
+// 最后仅对候选通过组合器校验的节点求值 :contains() 与 :has() 子树扫描，彻底消除非目标 <tr> 的重复子树扫描。
 func matchChainAt(node, root *html.Node, chain []selectorStep, idx int) bool {
 	if node == nil || node.Type != html.ElementNode {
 		return false
 	}
-	if !matchSimple(node, chain[idx].simple) {
+	step := &chain[idx]
+	if !matchSimpleCheap(node, &step.simple) {
 		return false
 	}
-	if idx == 0 {
-		return true
-	}
-	switch chain[idx].combinator {
-	case '>':
-		if node.Parent == nil || node.Parent == root {
-			return false
-		}
-		return matchChainAt(node.Parent, root, chain, idx-1)
-	case '+':
-		prev := prevElementSibling(node)
-		return matchChainAt(prev, root, chain, idx-1)
-	default: // ' ' 后代匹配
-		for p := node.Parent; p != nil && p != root; p = p.Parent {
-			if matchChainAt(p, root, chain, idx-1) {
-				return true
+	if idx > 0 {
+		switch step.combinator {
+		case '>':
+			if node.Parent == nil || node.Parent == root {
+				return false
+			}
+			if !matchChainAt(node.Parent, root, chain, idx-1) {
+				return false
+			}
+		case '+':
+			prev := prevElementSibling(node)
+			if !matchChainAt(prev, root, chain, idx-1) {
+				return false
+			}
+		default: // ' ' 后代匹配
+			matchedParent := false
+			for p := node.Parent; p != nil && p != root; p = p.Parent {
+				if matchChainAt(p, root, chain, idx-1) {
+					matchedParent = true
+					break
+				}
+			}
+			if !matchedParent {
+				return false
 			}
 		}
-		return false
 	}
+	return matchSimpleExpensive(node, &step.simple)
 }
 
-func matchSimple(n *html.Node, s simpleSelector) bool {
+func hasHTMLClass(classAttr, want string) bool {
+	if classAttr == "" || want == "" {
+		return false
+	}
+	n := len(classAttr)
+	i := 0
+	for i < n {
+		for i < n && (classAttr[i] == ' ' || classAttr[i] == '\t' || classAttr[i] == '\n' || classAttr[i] == '\r' || classAttr[i] == '\f') {
+			i++
+		}
+		start := i
+		for i < n && classAttr[i] != ' ' && classAttr[i] != '\t' && classAttr[i] != '\n' && classAttr[i] != '\r' && classAttr[i] != '\f' {
+			i++
+		}
+		if i > start && classAttr[start:i] == want {
+			return true
+		}
+	}
+	return false
+}
+
+func matchSimpleCheap(n *html.Node, s *simpleSelector) bool {
 	if s.tag != "" && !strings.EqualFold(n.Data, s.tag) {
 		return false
 	}
@@ -1467,16 +1701,9 @@ func matchSimple(n *html.Node, s simpleSelector) bool {
 		return false
 	}
 	if len(s.classes) > 0 {
-		clsSet := strings.Fields(getAttr(n, "class"))
+		classAttr := getAttr(n, "class")
 		for _, want := range s.classes {
-			found := false
-			for _, c := range clsSet {
-				if c == want {
-					found = true
-					break
-				}
-			}
-			if !found {
+			if !hasHTMLClass(classAttr, want) {
 				return false
 			}
 		}
@@ -1520,11 +1747,15 @@ func matchSimple(n *html.Node, s simpleSelector) bool {
 			return false
 		}
 	}
+	return true
+}
+
+func matchSimpleExpensive(n *html.Node, s *simpleSelector) bool {
 	if s.containsText != "" && !strings.Contains(nodeText(n), s.containsText) {
 		return false
 	}
-	for _, sub := range s.hasSub {
-		if len(queryAllCSS(n, sub)) == 0 {
+	for _, sub := range s.hasCompiled {
+		if !hasCompiledCSS(n, sub) {
 			return false
 		}
 	}
@@ -1541,6 +1772,21 @@ func walkElements(n *html.Node, fn func(*html.Node)) {
 	for c := n.FirstChild; c != nil; c = c.NextSibling {
 		walkElements(c, fn)
 	}
+}
+
+func walkElementsUntil(n *html.Node, fn func(*html.Node) bool) bool {
+	if n == nil {
+		return false
+	}
+	if n.Type == html.ElementNode && fn(n) {
+		return true
+	}
+	for c := n.FirstChild; c != nil; c = c.NextSibling {
+		if walkElementsUntil(c, fn) {
+			return true
+		}
+	}
+	return false
 }
 
 func prevElementSibling(n *html.Node) *html.Node {
@@ -1708,9 +1954,9 @@ func parseModernNexusFallbackRows(doc *html.Node, htmlBody string, site *Resolve
 		return nil
 	}
 
-	reDetailID := regexp.MustCompile(`(?:details\.php\?id=|/t/)(\d+)`)
 	seenID := make(map[string]bool)
 	seenContainer := make(map[*html.Node]bool)
+	multiIDCache := make(map[*html.Node]bool)
 	out := make([]domain.TorrentInfo, 0, len(anchors))
 
 	for _, anchor := range anchors {
@@ -1718,7 +1964,7 @@ func parseModernNexusFallbackRows(doc *html.Node, htmlBody string, site *Resolve
 		if href == "" {
 			continue
 		}
-		m := reDetailID.FindStringSubmatch(href)
+		m := reDetailIDFallback.FindStringSubmatch(href)
 		if len(m) < 2 {
 			continue
 		}
@@ -1727,7 +1973,7 @@ func parseModernNexusFallbackRows(doc *html.Node, htmlBody string, site *Resolve
 			continue
 		}
 
-		row := findSmallestTorrentContainer(anchor, tid, reDetailID, hasModernDetails)
+		row := findSmallestTorrentContainer(anchor, hasModernDetails, multiIDCache)
 		if row == nil || seenContainer[row] {
 			continue
 		}
@@ -1770,10 +2016,9 @@ func parseModernNexusFallbackRows(doc *html.Node, htmlBody string, site *Resolve
 		}
 
 		var imdb string
-		for _, ia := range queryAllCSS(row, `a[href*="imdb.com/title/tt"]`) {
-			if im := regexp.MustCompile(`tt\d+`).FindString(getAttr(ia, "href")); im != "" {
+		if ia := queryFirstCSS(row, `a[href*="imdb.com/title/tt"]`); ia != nil {
+			if im := reIMDbTT.FindString(getAttr(ia, "href")); im != "" {
 				imdb = im
-				break
 			}
 		}
 
@@ -1808,13 +2053,13 @@ func parseModernNexusFallbackRows(doc *html.Node, htmlBody string, site *Resolve
 	return out
 }
 
-func findSmallestTorrentContainer(anchor *html.Node, tid string, reDetailID *regexp.Regexp, modernNexus bool) *html.Node {
+func findSmallestTorrentContainer(anchor *html.Node, modernNexus bool, multiIDCache map[*html.Node]bool) *html.Node {
 	var best *html.Node
 	cur := anchor.Parent
 	for depth := 0; cur != nil && depth < 7; depth++ {
 		if cur.Type == html.ElementNode && (strings.EqualFold(cur.Data, "tr") || strings.EqualFold(cur.Data, "div") || strings.EqualFold(cur.Data, "li")) {
 			// 确保不会跨到包含其它不同种子详情页的外层列表容器中
-			if countDistinctTorrentIDs(cur, reDetailID) > 1 {
+			if hasMultipleTorrentIDs(cur, multiIDCache) {
 				break
 			}
 			if findFallbackDownloadHref(cur, modernNexus) != "" {
@@ -1829,17 +2074,39 @@ func findSmallestTorrentContainer(anchor *html.Node, tid string, reDetailID *reg
 	return best
 }
 
-func countDistinctTorrentIDs(n *html.Node, reDetailID *regexp.Regexp) int {
-	ids := make(map[string]bool)
-	for _, a := range queryAllCSS(n, `a[href*="details.php?id="], a[href*="/t/"]`) {
-		if m := reDetailID.FindStringSubmatch(getAttr(a, "href")); len(m) >= 2 {
-			ids[m[1]] = true
-			if len(ids) > 1 {
-				return len(ids)
-			}
+func hasMultipleTorrentIDs(n *html.Node, cache map[*html.Node]bool) bool {
+	if n == nil {
+		return false
+	}
+	if cache != nil {
+		if multi, ok := cache[n]; ok {
+			return multi
 		}
 	}
-	return len(ids)
+	firstID := ""
+	multi := false
+	walkElementsUntil(n, func(cur *html.Node) bool {
+		if cur == n || !strings.EqualFold(cur.Data, "a") {
+			return false
+		}
+		href := getAttr(cur, "href")
+		if href == "" || (!strings.Contains(href, "details.php?id=") && !strings.Contains(href, "/t/")) {
+			return false
+		}
+		if m := reDetailIDFallback.FindStringSubmatch(href); len(m) >= 2 {
+			if firstID == "" {
+				firstID = m[1]
+			} else if firstID != m[1] {
+				multi = true
+				return true
+			}
+		}
+		return false
+	})
+	if cache != nil {
+		cache[n] = multi
+	}
+	return multi
 }
 
 func findFallbackDownloadHref(row *html.Node, modernNexus bool) string {
@@ -1847,7 +2114,7 @@ func findFallbackDownloadHref(row *html.Node, modernNexus bool) string {
 	if !modernNexus {
 		sel = `a[href*="/dl/"], a.dl_a, a[href*="download.php?id="]`
 	}
-	for _, a := range queryAllCSS(row, sel) {
+	if a := queryFirstCSS(row, sel); a != nil {
 		if href := strings.TrimSpace(getAttr(a, "href")); href != "" {
 			return href
 		}
@@ -1859,20 +2126,26 @@ func extractFallbackAnchorTitle(anchor, row *html.Node) string {
 	if t := strings.TrimSpace(getAttr(anchor, "title")); t != "" {
 		return t
 	}
-	if bNodes := queryAllCSS(anchor, "b"); len(bNodes) > 0 {
-		if t := strings.TrimSpace(nodeText(bNodes[0])); t != "" {
+	if bNode := queryFirstCSS(anchor, "b"); bNode != nil {
+		if t := strings.TrimSpace(nodeText(bNode)); t != "" {
 			return t
 		}
 	}
 	if t := strings.TrimSpace(nodeText(anchor)); t != "" {
 		return t
 	}
-	for _, h := range queryAllCSS(row, `[title]`) {
-		if t := strings.TrimSpace(getAttr(h, "title")); len([]rune(t)) >= 4 {
-			return t
+	var fallbackTitle string
+	walkElementsUntil(row, func(h *html.Node) bool {
+		if h == row {
+			return false
 		}
-	}
-	return ""
+		if t := strings.TrimSpace(getAttr(h, "title")); len([]rune(t)) >= 4 {
+			fallbackTitle = t
+			return true
+		}
+		return false
+	})
+	return fallbackTitle
 }
 
 func extractFallbackDescription(row, anchor *html.Node, title string) string {
@@ -1900,7 +2173,6 @@ func extractFallbackDescription(row, anchor *html.Node, title string) string {
 }
 
 func extractModernDivMetrics(row, anchor *html.Node) (sizeBytes int64, seeders, peers, grabs int, pubDate string) {
-	reDate := regexp.MustCompile(`^\d{4}-\d{2}-\d{2}`)
 	var intCandidates []int
 	var walk func(*html.Node)
 	walk = func(cur *html.Node) {
@@ -1908,21 +2180,21 @@ func extractModernDivMetrics(row, anchor *html.Node) (sizeBytes int64, seeders, 
 			return
 		}
 		if cur.Type == html.ElementNode {
-			if tv := strings.TrimSpace(getAttr(cur, "title")); tv != "" && reDate.MatchString(tv) && pubDate == "" {
+			if tv := strings.TrimSpace(getAttr(cur, "title")); tv != "" && reDatePrefixYMD.MatchString(tv) && pubDate == "" {
 				pubDate = tv
 			}
-			cls := strings.ToLower(getAttr(cur, "class"))
-			txt := strings.TrimSpace(nodeText(cur))
 			if cur.FirstChild != nil && cur.FirstChild == cur.LastChild && cur.FirstChild.Type == html.TextNode {
+				txt := strings.TrimSpace(cur.FirstChild.Data)
 				if sizeBytes <= 0 && reStrictFileSize.MatchString(txt) {
 					sizeBytes = ParseFileSizeBytes(txt)
 				} else if v, err := strconv.Atoi(strings.ReplaceAll(txt, ",", "")); err == nil && v >= 0 {
+					cls := getAttr(cur, "class")
 					switch {
-					case strings.Contains(cls, "seed"):
+					case containsFoldASCII(cls, "seed"):
 						seeders = v
-					case strings.Contains(cls, "leech"), strings.Contains(cls, "peer"):
+					case containsFoldASCII(cls, "leech"), containsFoldASCII(cls, "peer"):
 						peers = v
-					case strings.Contains(cls, "snatch"), strings.Contains(cls, "grab"), strings.Contains(cls, "complet"):
+					case containsFoldASCII(cls, "snatch"), containsFoldASCII(cls, "grab"), containsFoldASCII(cls, "complet"):
 						grabs = v
 					default:
 						intCandidates = append(intCandidates, v)
@@ -1948,36 +2220,81 @@ func extractModernDivMetrics(row, anchor *html.Node) (sizeBytes int64, seeders, 
 	return sizeBytes, seeders, peers, grabs, pubDate
 }
 
+// detectFallbackPromoFactors 单遍 DOM 扫描属性与文本识别促销因子，消除 html.Render 整行重序列化与 strings.ToLower 分配。
 func detectFallbackPromoFactors(row *html.Node) (dlFactor, ulFactor float64) {
 	dlFactor, ulFactor = 1.0, 1.0
-	htmlLow := strings.ToLower(renderNodeHTML(row))
+	if row == nil {
+		return dlFactor, ulFactor
+	}
+	var hasFree2Up, hasFree, has50, has30, has2Up bool
+	checkVal := func(val string, isText bool) {
+		if val == "" {
+			return
+		}
+		if !hasFree2Up && (containsFoldASCII(val, "pro_free2up") || containsFoldASCII(val, "2xfree") || containsFoldASCII(val, "2x free")) {
+			hasFree2Up = true
+		}
+		if !hasFree {
+			if containsFoldASCII(val, "pro_free") || containsFoldASCII(val, "freeleech") {
+				hasFree = true
+			} else if isText && strings.EqualFold(strings.TrimSpace(val), "free") {
+				hasFree = true
+			}
+		}
+		if !has50 && (containsFoldASCII(val, "pro_50pctdown") || strings.Contains(val, "50%")) {
+			has50 = true
+		}
+		if !has30 && (containsFoldASCII(val, "pro_30pctdown") || strings.Contains(val, "30%")) {
+			has30 = true
+		}
+		if !has2Up && (containsFoldASCII(val, "pro_2up") || containsFoldASCII(val, "2x")) {
+			has2Up = true
+		}
+	}
+	var walk func(*html.Node)
+	walk = func(n *html.Node) {
+		if n == nil {
+			return
+		}
+		if n.Type == html.ElementNode {
+			for _, a := range n.Attr {
+				checkVal(a.Val, false)
+			}
+		} else if n.Type == html.TextNode {
+			checkVal(n.Data, true)
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
+	}
+	walk(row)
 	switch {
-	case strings.Contains(htmlLow, "pro_free2up") || strings.Contains(htmlLow, "2xfree") || strings.Contains(htmlLow, "2x free"):
+	case hasFree2Up:
 		dlFactor, ulFactor = 0.0, 2.0
-	case strings.Contains(htmlLow, "pro_free") || strings.Contains(htmlLow, "freeleech") || strings.Contains(htmlLow, ">free<"):
+	case hasFree:
 		dlFactor = 0.0
-	case strings.Contains(htmlLow, "pro_50pctdown") || strings.Contains(htmlLow, "50%"):
+	case has50:
 		dlFactor = 0.5
-	case strings.Contains(htmlLow, "pro_30pctdown") || strings.Contains(htmlLow, "30%"):
+	case has30:
 		dlFactor = 0.3
 	}
-	if strings.Contains(htmlLow, "pro_2up") || strings.Contains(htmlLow, "2x") {
+	if has2Up {
 		ulFactor = 2.0
 	}
 	return dlFactor, ulFactor
 }
 
-func renderNodeHTML(n *html.Node) string {
-	var b strings.Builder
-	_ = html.Render(&b, n)
-	return b.String()
-}
-
 func catTextFromFallbackRow(row *html.Node) string {
-	for _, img := range queryAllCSS(row, `img[alt], img[title]`) {
-		if alt := strings.TrimSpace(firstNonEmpty(getAttr(img, "alt"), getAttr(img, "title"))); alt != "" {
-			return alt
+	var found string
+	walkElementsUntil(row, func(n *html.Node) bool {
+		if n == row || !strings.EqualFold(n.Data, "img") {
+			return false
 		}
-	}
-	return ""
+		if alt := strings.TrimSpace(firstNonEmpty(getAttr(n, "alt"), getAttr(n, "title"))); alt != "" {
+			found = alt
+			return true
+		}
+		return false
+	})
+	return found
 }

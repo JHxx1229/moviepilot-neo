@@ -446,7 +446,8 @@ func (c *PlexClient) RefreshByPaths(ctx context.Context, paths []string) error {
 		sectionID string
 		dir       string
 	}
-	dedup := make(map[refreshKey]bool)
+	dedup := make(map[refreshKey]bool, len(paths))
+	ordered := make([]refreshKey, 0, len(paths))
 	needFullFallback := false
 
 	for _, p := range paths {
@@ -455,17 +456,21 @@ func (c *PlexClient) RefreshByPaths(ctx context.Context, paths []string) error {
 			needFullFallback = true
 			continue
 		}
-		dedup[refreshKey{sectionID: secID, dir: dir}] = true
+		rk := refreshKey{sectionID: secID, dir: dir}
+		if !dedup[rk] {
+			dedup[rk] = true
+			ordered = append(ordered, rk)
+		}
 	}
 
 	var firstErr error
-	for rk := range dedup {
+	for _, rk := range ordered {
 		endpoint := fmt.Sprintf("/library/sections/%s/refresh?path=%s", url.PathEscape(rk.sectionID), url.QueryEscape(rk.dir))
 		if err := c.doRequest(ctx, http.MethodGet, endpoint, nil); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
-	if needFullFallback && len(dedup) == 0 {
+	if needFullFallback && len(ordered) == 0 {
 		return c.RefreshRoot(ctx)
 	}
 	return firstErr
