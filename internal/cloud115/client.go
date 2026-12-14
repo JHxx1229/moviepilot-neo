@@ -103,8 +103,15 @@ type Client struct {
 
 	uploadCacheLock sync.Mutex
 	uploadCache     UploadCacheStore
+	pendingInitMu   sync.Mutex
+	pendingInits    map[string]pendingInitSession
 	treeStore       CloudTreeStore
 	offlineStore    OfflineTaskStore
+}
+
+type pendingInitSession struct {
+	data      uploadInitData
+	createdAt time.Time
 }
 
 // NewClient 初始化 115 双通道客户端。

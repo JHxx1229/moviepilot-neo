@@ -63,6 +63,8 @@ type SearchRequest struct {
 	MaxConcurrency     int
 	FlushInterval      time.Duration // 默认 1s
 	FlushBatchSize     int           // 默认 48 条
+	SiteTimeout        time.Duration // 可选单站总预算超时（默认基于 site.Runtime.Timeout 自动推导）
+	TotalTimeout       time.Duration // 可选多站聚合总超时兜底（多站且 ctx 无 deadline 时默认 90s）
 	FilterProfileName  string
 	FilterProfileNames []string
 	MediaCategory      string
@@ -343,6 +345,18 @@ func (e *SearchEngine) Search(ctx context.Context, req SearchRequest, emit func(
 		Sites:      snapshotSites(),
 	})
 
+	searchCtx := ctx
+	var searchCancel context.CancelFunc
+	if req.TotalTimeout > 0 {
+		searchCtx, searchCancel = context.WithTimeout(ctx, req.TotalTimeout)
+		defer searchCancel()
+	} else if len(req.Sites) > 1 {
+		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+			searchCtx, searchCancel = context.WithTimeout(ctx, 90*time.Second)
+			defer searchCancel()
+		}
+	}
+
 	// 定时 1s 刷盘协程，保证低速站点也有平滑 SSE 输出
 	stopFlush := make(chan struct{})
 	var flushWG sync.WaitGroup
@@ -353,7 +367,7 @@ func (e *SearchEngine) Search(ctx context.Context, req SearchRequest, emit func(
 		defer ticker.Stop()
 		for {
 			select {
-			case <-ctx.Done():
+			case <-searchCtx.Done():
 				return
 			case <-stopFlush:
 				return
@@ -379,11 +393,11 @@ func (e *SearchEngine) Search(ctx context.Context, req SearchRequest, emit func(
 			select {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
-			case <-ctx.Done():
+			case <-searchCtx.Done():
 				return
 			}
 
-			outcome := e.searchSingleSite(ctx, st, keywords, req)
+			outcome := e.searchSingleSite(searchCtx, st, keywords, req)
 
 			mu.Lock()
 			rawTotal += outcome.rawCount
@@ -558,12 +572,28 @@ func (e *SearchEngine) searchSingleSite(ctx context.Context, site *ResolvedSite,
 		}
 	}
 
+	siteBudget := req.SiteTimeout
+	if siteBudget <= 0 {
+		perReq := siteRequestTimeout(site)
+		siteBudget = perReq * 2
+		if siteBudget < 20*time.Second {
+			siteBudget = 20 * time.Second
+		}
+		if siteBudget > 45*time.Second && perReq <= 45*time.Second {
+			siteBudget = 45 * time.Second
+		} else if perReq > 45*time.Second {
+			siteBudget = perReq
+		}
+	}
+	siteCtx, siteCancel := context.WithTimeout(ctx, siteBudget)
+	defer siteCancel()
+
 	var collected []SearchResultItem
 	anySuccess := false
 
 kwLoop:
 	for _, kw := range keywords {
-		if ctx.Err() != nil {
+		if siteCtx.Err() != nil {
 			break
 		}
 		// 英文站点跳过纯中文关键字，防止无意义请求
@@ -573,16 +603,16 @@ kwLoop:
 
 		qualifiedHitsForKeyword := 0
 		for page := 0; page < req.MaxPagesPerSite; page++ {
-			if ctx.Err() != nil {
+			if siteCtx.Err() != nil {
 				break kwLoop
 			}
-			res, err := e.cachedSearchSite(ctx, site, kw, req.MediaType, req.Category, page)
+			res, err := e.cachedSearchSite(siteCtx, site, kw, req.MediaType, req.Category, page)
 			if err != nil {
 				out.errMsg = err.Error()
 				out.authFailed = res.AuthFailed
 				reason := classifySiteSearchError(err, res.AuthFailed)
 				if e.sentinel != nil {
-					e.sentinel.RecordFailure(ctx, site.Def.Domain, err.Error(), res.AuthFailed)
+					e.sentinel.RecordFailure(siteCtx, site.Def.Domain, err.Error(), res.AuthFailed)
 				}
 				if e.logger != nil {
 					e.logger.WarnContext(ctx, fmt.Sprintf("站点[%s]搜索异常：%s", siteName, reason),
@@ -596,9 +626,21 @@ kwLoop:
 						"error", err.Error(),
 					)
 				}
-				// 遇到限流(429)/认证失效/风控挑战/超时连接故障，立即中止当前站全部剩余关键词（彻底杜绝 429 续轰雪崩）
-				if res.AuthFailed || reason == "rate_limited" || reason == "challenge_blocked" || reason == "auth_failed" || reason == "circuit_open" {
+				// 遇到限流(429)/认证失效/风控挑战(waf_or_cf)/超时/网络请求故障或已触发熔断，立即中止当前站全部剩余关键词
+				if res.AuthFailed ||
+					reason == "rate_limited" ||
+					reason == "waf_or_cf" ||
+					reason == "challenge_blocked" ||
+					reason == "auth_failed" ||
+					reason == "circuit_open" ||
+					reason == "timeout" ||
+					reason == "request_error" {
 					break kwLoop
+				}
+				if e.sentinel != nil {
+					if open, _ := e.sentinel.IsCircuitOpen(site.Def.Domain, false); open {
+						break kwLoop
+					}
 				}
 				break // 其他单关键词错误停止翻页
 			}

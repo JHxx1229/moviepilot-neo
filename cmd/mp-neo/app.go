@@ -64,6 +64,7 @@ type App struct {
 	Scheduler      *scheduler.Scheduler
 	Cloud115       *cloud115.Client
 	StrmWriter     *strm.Writer
+	PlayHealth     *strm.PlayHealthMonitor
 	PluginMgr      *pluginhost.Manager
 	Notifier       *notify.Dispatcher
 	TGHandler      *notify.TelegramInteractionHandler
@@ -814,6 +815,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		Scheduler:      sched,
 		Cloud115:       cloudClient,
 		StrmWriter:     strmWriter,
+		PlayHealth:     playHealth,
 		PluginMgr:      pluginMgr,
 		Notifier:       notifier,
 		TGHandler:      tgHandler,
@@ -879,6 +881,9 @@ func (a *App) ShutdownStepsFor(httpServer *http.Server) ShutdownSteps {
 			}
 			if a.SubUnbind != nil {
 				a.SubUnbind()
+			}
+			if a.PlayHealth != nil {
+				_ = a.PlayHealth.Close(ctx)
 			}
 			if a.MediaServer != nil {
 				_ = a.MediaServer.Close(ctx)

@@ -89,6 +89,10 @@ func (b *tokenBucket) tryTake(now time.Time) (bool, time.Duration) {
 	return false, wait
 }
 
+type asyncNotificationEnqueuer interface {
+	Enqueue(msg domain.NotificationMessage) error
+}
+
 // QoSScheduler 实现 P0 > P1 > P2 严格三级抢占队列、双独立 QPS 令牌桶与 CloudGuard 风控护盾。
 type QoSScheduler struct {
 	storageSlug string
@@ -111,6 +115,13 @@ type QoSScheduler struct {
 	channelCoolMu     sync.RWMutex
 	channelCool       map[string]time.Time           // openapi | cookie:<id> -> cooldown end
 	channelState      map[string]*channelGuardRecord // 分通道阶梯冷却档位与原因
+
+	// 非阻塞告警与异步防抖快照落盘，避免阻塞 P0 /redirect 热切路径
+	notifSem  chan struct{}
+	snapCh    chan struct{}
+	snapDirty atomic.Bool
+	snapOnce  sync.Once
+	snapWG    sync.WaitGroup
 
 	// 可观测统计
 	p0Count atomic.Int64
@@ -138,6 +149,8 @@ func NewQoSScheduler(storageSlug string, apiQPS, downURLQPS float64, cooldown ti
 		},
 		channelCool:  make(map[string]time.Time),
 		channelState: make(map[string]*channelGuardRecord),
+		notifSem:     make(chan struct{}, 16),
+		snapCh:       make(chan struct{}, 1),
 		closed:       make(chan struct{}),
 	}
 }
@@ -198,7 +211,68 @@ func (s *QoSScheduler) CurrentPolicy() (apiQPS, downURLQPS float64, maxCooldown 
 	return s.buckets[BucketAPI].rateVal(), s.buckets[BucketDownURL].rateVal(), cd
 }
 
-func (s *QoSScheduler) emitGuardSnapshot() {
+func (s *QoSScheduler) sendNotificationAsync(msg domain.NotificationMessage) {
+	if s == nil || s.notifier == nil {
+		return
+	}
+	if enq, ok := s.notifier.(asyncNotificationEnqueuer); ok {
+		_ = enq.Enqueue(msg)
+		return
+	}
+	if s.notifSem == nil {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			_, _ = s.notifier.Send(ctx, msg)
+		}()
+		return
+	}
+	select {
+	case s.notifSem <- struct{}{}:
+		go func() {
+			defer func() { <-s.notifSem }()
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			_, _ = s.notifier.Send(ctx, msg)
+		}()
+	default:
+	}
+}
+
+func (s *QoSScheduler) startSnapshotWorker() {
+	s.snapOnce.Do(func() {
+		s.snapWG.Add(1)
+		go func() {
+			defer s.snapWG.Done()
+			const debounce = 150 * time.Millisecond
+			for {
+				select {
+				case <-s.closed:
+					if s.snapDirty.Swap(false) {
+						s.flushGuardSnapshotNow()
+					}
+					return
+				case <-s.snapCh:
+					timer := time.NewTimer(debounce)
+					select {
+					case <-s.closed:
+						timer.Stop()
+						if s.snapDirty.Swap(false) {
+							s.flushGuardSnapshotNow()
+						}
+						return
+					case <-timer.C:
+					}
+					if s.snapDirty.Swap(false) {
+						s.flushGuardSnapshotNow()
+					}
+				}
+			}
+		}()
+	})
+}
+
+func (s *QoSScheduler) flushGuardSnapshotNow() {
 	s.guardMu.RLock()
 	fn := s.onGuardChange
 	s.guardMu.RUnlock()
@@ -206,6 +280,31 @@ func (s *QoSScheduler) emitGuardSnapshot() {
 		return
 	}
 	fn(s.ExportGuardSnapshot())
+}
+
+// FlushGuardSnapshot 立即同步落盘尚未刷出的冷却快照（供优雅停机或测试确定性校验使用）。
+func (s *QoSScheduler) FlushGuardSnapshot() {
+	if s == nil {
+		return
+	}
+	if s.snapDirty.Swap(false) {
+		s.flushGuardSnapshotNow()
+	}
+}
+
+func (s *QoSScheduler) emitGuardSnapshot() {
+	s.guardMu.RLock()
+	hasCallback := s.onGuardChange != nil
+	s.guardMu.RUnlock()
+	if !hasCallback {
+		return
+	}
+	s.snapDirty.Store(true)
+	s.startSnapshotWorker()
+	select {
+	case s.snapCh <- struct{}{}:
+	default:
+	}
 }
 
 // ExportGuardSnapshot 导出当前未过期的全局与分通道冷却快照（用于重启持久化）。
@@ -286,10 +385,14 @@ func (s *QoSScheduler) RestoreGuardSnapshot(snap PersistedGuardSnapshot) {
 	s.channelCoolMu.Unlock()
 }
 
-// Close 停止调度器内部唤醒协程。
+// Close 停止调度器内部唤醒协程，并同步刷出挂起的风控快照。
 func (s *QoSScheduler) Close() {
 	s.once.Do(func() {
 		close(s.closed)
+		s.snapWG.Wait()
+		if s.snapDirty.Swap(false) {
+			s.flushGuardSnapshotNow()
+		}
 	})
 }
 
@@ -488,14 +591,12 @@ func (s *QoSScheduler) TripGuard(ctx context.Context, reason string, customCoold
 				"state":        state,
 			})
 		}
-		if s.notifier != nil {
-			_, _ = s.notifier.Send(ctx, domain.NotificationMessage{
-				Channel: "telegram",
-				MType:   "系统通知",
-				Title:   "115 CloudGuard 风控护盾触发",
-				Text:    "存储 [" + s.storageSlug + "] 触发限流冷却（原因：" + reason + "），已自动冻结 P1/P2 后台任务保号，P0 播放优先使用直链缓存。",
-			})
-		}
+		s.sendNotificationAsync(domain.NotificationMessage{
+			Channel: "telegram",
+			MType:   "系统通知",
+			Title:   "115 CloudGuard 风控护盾触发",
+			Text:    "存储 [" + s.storageSlug + "] 触发限流冷却（原因：" + reason + "），已自动冻结 P1/P2 后台任务保号，P0 播放优先使用直链缓存。",
+		})
 	}
 	s.emitGuardSnapshot()
 }
@@ -671,8 +772,8 @@ func (s *QoSScheduler) RecordChannelRateLimit(ctx context.Context, channelKey, r
 			"reason", reason,
 		)
 	}
-	if shouldNotify && s.notifier != nil {
-		_, _ = s.notifier.Send(ctx, domain.NotificationMessage{
+	if shouldNotify {
+		s.sendNotificationAsync(domain.NotificationMessage{
 			Channel: "telegram",
 			MType:   "系统通知",
 			Title:   fmt.Sprintf("115 通道[%s]阶梯冷却 L%d", channelKey, tier),

@@ -85,6 +85,14 @@ type StrmRecord struct {
 	UpdatedAt        time.Time  `json:"updated_at"`
 }
 
+// StrmPlayOutcomeDelta 表示内存聚合的 STRM 播放统计增量，供定时批量刷库避免阻塞 P0 /redirect。
+type StrmPlayOutcomeDelta struct {
+	StrmPath   string
+	OKDelta    int64
+	FailDelta  int64
+	LastPlayAt time.Time
+}
+
 // StrmMetaStore 跨 L2 窄接口：供 mediaproxy / strm / cloud115 / chain / pluginhost 共享 STRM 与 MediaInfo 缓存读写。
 type StrmMetaStore interface {
 	GetStrmByPath(ctx context.Context, strmPath string) (*StrmRecord, error)

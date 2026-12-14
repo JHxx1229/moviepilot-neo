@@ -228,6 +228,34 @@ func (d *DB) RecordStrmPlayOutcome(ctx context.Context, strmPath string, ok bool
 	return err
 }
 
+// RecordStrmPlayOutcomesBatch 在单个 SQLite 事务内批量落盘内存缓冲的播放成功/失败计数，避免 /redirect 同步写库阻塞。
+func (d *DB) RecordStrmPlayOutcomesBatch(ctx context.Context, deltas []domain.StrmPlayOutcomeDelta) error {
+	if len(deltas) == 0 {
+		return nil
+	}
+	now := time.Now().UTC()
+	return d.WithTx(ctx, func(tx *Tx) error {
+		stmt, err := tx.raw.PrepareContext(ctx, d.Rebind(`UPDATE strm_record SET play_ok_count = play_ok_count + ?, play_fail_count = play_fail_count + ?, last_play_at = ?, updated_at = ? WHERE strm_path = ?`))
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+		for _, item := range deltas {
+			if item.StrmPath == "" || (item.OKDelta == 0 && item.FailDelta == 0) {
+				continue
+			}
+			ts := item.LastPlayAt.UTC()
+			if ts.IsZero() {
+				ts = now
+			}
+			if _, err := stmt.ExecContext(ctx, item.OKDelta, item.FailDelta, ts, now, item.StrmPath); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
 // ==================== StrmMediaInfoCache ====================
 
 const strmMediaInfoCols = `id, storage_slug, media_key, media_rel_path, pick_code, file_size, container, runtime_ticks, video_range, dv_profile, media_streams_zst, probed_source, probe_status, last_error, updated_at`

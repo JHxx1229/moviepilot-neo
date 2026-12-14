@@ -315,10 +315,10 @@ func (h *RedirectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				"storage", storage, "pick_code", pickCode, "cloud_path", resolvedCloudPath,
 				"span_ms", time.Since(startAt).Milliseconds(), "error", err.Error())
 		}
-		if h.Health != nil && matchedRec != nil {
-			_, _ = h.Health.ReportOutcome(r.Context(), matchedRec.StrmPath, false)
-		}
 		http.Error(w, "failed to resolve cloud link", http.StatusBadGateway)
+		if h.Health != nil && matchedRec != nil {
+			h.Health.RecordOutcomeAsync(matchedRec.StrmPath, false)
+		}
 		return
 	}
 
@@ -328,12 +328,12 @@ func (h *RedirectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"span_ms", time.Since(startAt).Milliseconds())
 	}
 
-	if h.Health != nil && matchedRec != nil {
-		_, _ = h.Health.ReportOutcome(r.Context(), matchedRec.StrmPath, true)
-	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Location", link.URL)
 	w.WriteHeader(http.StatusFound)
+	if h.Health != nil && matchedRec != nil {
+		h.Health.RecordOutcomeAsync(matchedRec.StrmPath, true)
+	}
 }
 
 // ============================

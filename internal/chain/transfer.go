@@ -342,16 +342,16 @@ type activeTaskControl struct {
 
 // TransferChain 统一本地上传、115 秒传/延迟秒传调度与云端先改名后秒移整理状态机。
 type TransferChain struct {
-	mu          sync.RWMutex
-	deps        TransferChainDeps
-	policy      domain.Cloud115UploadPolicy
-	active      map[string]ActiveTransferTask
-	controls    map[string]*activeTaskControl
-	batchDepth  int
-	uploadSem   chan struct{}
-	uploadSemMu sync.Mutex
-	bgCtx       context.Context
-	bgCancel    context.CancelFunc
+	mu         sync.RWMutex
+	deps       TransferChainDeps
+	policy     domain.Cloud115UploadPolicy
+	active     map[string]ActiveTransferTask
+	controls   map[string]*activeTaskControl
+	asyncPaths map[string]string // 异步/延迟秒传任务按 MediaRelPath 轻量去重表（避免长持 PathMutex）
+	batchDepth int
+	uploadSem  *keylock.DynamicSemaphore
+	bgCtx      context.Context
+	bgCancel   context.CancelFunc
 }
 
 // NewTransferChain 创建统一整理状态机。
@@ -365,13 +365,14 @@ func NewTransferChain(deps TransferChainDeps) *TransferChain {
 	}
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	return &TransferChain{
-		deps:      deps,
-		policy:    pol,
-		active:    make(map[string]ActiveTransferTask),
-		controls:  make(map[string]*activeTaskControl),
-		uploadSem: make(chan struct{}, pol.MaxUploadTasks),
-		bgCtx:     bgCtx,
-		bgCancel:  bgCancel,
+		deps:       deps,
+		policy:     pol,
+		active:     make(map[string]ActiveTransferTask),
+		controls:   make(map[string]*activeTaskControl),
+		asyncPaths: make(map[string]string),
+		uploadSem:  keylock.NewDynamicSemaphore(pol.MaxUploadTasks),
+		bgCtx:      bgCtx,
+		bgCancel:   bgCancel,
 	}
 }
 
@@ -403,10 +404,8 @@ func (c *TransferChain) SetUploadPolicy(p domain.Cloud115UploadPolicy) {
 	oldMax := c.policy.MaxUploadTasks
 	c.policy = norm
 	c.mu.Unlock()
-	if oldMax != norm.MaxUploadTasks {
-		c.uploadSemMu.Lock()
-		c.uploadSem = make(chan struct{}, norm.MaxUploadTasks)
-		c.uploadSemMu.Unlock()
+	if oldMax != norm.MaxUploadTasks && c.uploadSem != nil {
+		c.uploadSem.SetLimit(norm.MaxUploadTasks)
 	}
 }
 
@@ -455,18 +454,16 @@ func (c *TransferChain) CancelTask(key string) bool {
 }
 
 func (c *TransferChain) acquireUploadSlot(ctx context.Context) (func(), error) {
-	c.uploadSemMu.Lock()
-	sem := c.uploadSem
-	c.uploadSemMu.Unlock()
-	if sem == nil {
+	if c.uploadSem == nil {
 		return func() {}, nil
 	}
-	select {
-	case sem <- struct{}{}:
-		return func() { <-sem }, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	if err := c.uploadSem.Acquire(ctx); err != nil {
+		return nil, err
 	}
+	var once sync.Once
+	return func() {
+		once.Do(c.uploadSem.Release)
+	}, nil
 }
 
 // BackgroundContext 返回整理链长生命周期后台上下文（仅在服务优雅停机时取消，不受 HTTP 请求断开影响）。
@@ -746,6 +743,7 @@ func (c *TransferChain) trackEnd(key string) {
 	c.mu.Lock()
 	delete(c.active, key)
 	delete(c.controls, key)
+	delete(c.asyncPaths, key)
 	c.mu.Unlock()
 }
 
@@ -798,12 +796,37 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 	}
 
 	trackKey := rel.String()
+	// 轻量去重校验：若同目标路径已在后台延迟秒传/异步上传队列中（未长持 PathMutex），避免覆写活跃状态或重复入队
+	c.mu.RLock()
+	existingSrc, hasAsync := c.asyncPaths[trackKey]
+	existingState := ""
+	if hasAsync {
+		if cur, ok := c.active[trackKey]; ok {
+			existingState = cur.State
+		}
+	}
+	c.mu.RUnlock()
+	if hasAsync {
+		unlock()
+		if strings.TrimSpace(existingSrc) == strings.TrimSpace(task.SrcPath) {
+			return &TransferOutcome{
+				MediaRelPath: rel,
+				Status:       true,
+				Queued:       true,
+				QueueKey:     trackKey,
+				QueueState:   existingState,
+				ActualMode:   TransferModeLocalUpload115,
+			}, nil
+		}
+		return nil, fmt.Errorf("目标路径 %s 已有进行中的异步上传任务(%s)，跳过重复入队", trackKey, existingState)
+	}
+
 	c.trackStart(trackKey, task)
 	handedOff := false
 	defer func() {
+		unlock()
 		if !handedOff {
 			c.trackEnd(trackKey)
-			unlock()
 		}
 	}()
 
@@ -1046,8 +1069,15 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 					}
 				}
 
+				c.mu.Lock()
+				if c.asyncPaths == nil {
+					c.asyncPaths = make(map[string]string)
+				}
+				c.asyncPaths[trackKey] = task.SrcPath
+				c.mu.Unlock()
+
 				handedOff = true
-				go c.runAsyncCloud115Upload(bgCtx, bgCancel, unlock, trackKey, forceCh, shouldDelay, policy,
+				go c.runAsyncCloud115Upload(bgCtx, bgCancel, trackKey, forceCh, shouldDelay, policy,
 					task, rel, proj, storageSlug, transferSource, cloudPath, probedInfo, progressExec, startedAt)
 
 				outcome.Status = true
@@ -1837,7 +1867,6 @@ func (c *TransferChain) finalizeCloud115Upload(
 func (c *TransferChain) runAsyncCloud115Upload(
 	bgCtx context.Context,
 	bgCancel context.CancelFunc,
-	unlock func(),
 	trackKey string,
 	forceCh <-chan struct{},
 	shouldDelay bool,
@@ -1856,7 +1885,6 @@ func (c *TransferChain) runAsyncCloud115Upload(
 	)
 	defer func() {
 		bgCancel()
-		unlock()
 		c.trackEnd(trackKey)
 		if task.OnAsyncComplete != nil {
 			cbCtx, cbCancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -1886,7 +1914,7 @@ func (c *TransferChain) runAsyncCloud115Upload(
 	}
 	progressCb := c.makeUploadProgressCallback(trackKey)
 
-	// 1. 延迟等待期：按间隔定期轮询秒传，期间命中秒传立即完成；支持随时 ForceUploadNow 跳出等待或 CancelTask 取消
+	// 1. 延迟等待期（不持有 PathMutex 与上传槽位）：按间隔定期轮询秒传，期间命中秒传立即完成；支持随时 ForceUploadNow 跳出等待或 CancelTask 取消
 	if shouldDelay {
 		deadline := time.Now().Add(time.Duration(policy.DelayUploadSeconds) * time.Second)
 		checkInterval := time.Duration(policy.InstantCheckInterval) * time.Second
@@ -1951,14 +1979,21 @@ func (c *TransferChain) runAsyncCloud115Upload(
 					at.RetryCount = checksDone
 				})
 				probeStart := time.Now()
+				pathUnlock, lerr := c.deps.PathMutex.Acquire(bgCtx, rel)
+				if lerr != nil {
+					recordUserCanceled("用户已取消延迟秒传等待任务")
+					return
+				}
 				res, perr := progressExec.UploadToCloudWithOptions(bgCtx, storageSlug, task.SrcPath, cloudPath, CloudUploadOptions{
 					RapidOnly:  true,
 					OnProgress: progressCb,
 				})
 				if perr == nil && res != nil && res.Rapid && !res.NeedUpload {
 					finalOutcome, finalErr = c.finalizeCloud115Upload(bgCtx, task, rel, proj, storageSlug, transferSource, cloudPath, probedInfo, res, outcome, startedAt, probeStart)
+					pathUnlock()
 					return
 				}
+				pathUnlock()
 				if c.deps.Logger != nil {
 					c.deps.Logger.InfoContext(bgCtx, fmt.Sprintf("第 %d/%d 次重试 115 秒传仍未命中：%s", checksDone, maxChecks, srcBase),
 						"src", task.SrcPath, "checks_done", checksDone, "max_checks", maxChecks)
@@ -1967,24 +2002,7 @@ func (c *TransferChain) runAsyncCloud115Upload(
 		}
 	}
 
-	// 2. 进入并发上传信号量控制 + 自动重试实传（OSS 分片断点续传，带实时进度条）
-	c.updateActive(trackKey, func(at *ActiveTransferTask) {
-		at.State = "queued"
-		at.StageLabel = "排队等待上传槽位"
-		at.CanForceUpload = false
-		at.CanCancel = true
-		at.NextRetryAt = ""
-	})
-	releaseSlot, serr := c.acquireUploadSlot(bgCtx)
-	if serr != nil {
-		if c.deps.Logger != nil {
-			c.deps.Logger.WarnContext(bgCtx, fmt.Sprintf("上传任务排队期间已取消：%s", srcBase), "src", task.SrcPath)
-		}
-		recordUserCanceled("用户已取消 115 排队上传任务")
-		return
-	}
-	defer releaseSlot()
-
+	// 2. 进入并发上传信号量控制 + 自动重试实传（OSS 分片断点续传，每次尝试内短持上传槽位与路径锁，重试休眠期立即释放槽位）
 	maxAttempts := 1 + policy.UploadRetryCount
 	if maxAttempts < 1 {
 		maxAttempts = 1
@@ -2003,6 +2021,33 @@ func (c *TransferChain) runAsyncCloud115Upload(
 			recordUserCanceled("用户已取消 115 分片上传任务")
 			return
 		}
+
+		c.updateActive(trackKey, func(at *ActiveTransferTask) {
+			at.State = "queued"
+			if attempt == 1 {
+				at.StageLabel = "排队等待上传槽位"
+			} else {
+				at.StageLabel = fmt.Sprintf("排队等待第 %d 次重试上传槽位", attempt)
+			}
+			at.CanForceUpload = false
+			at.CanCancel = true
+			at.NextRetryAt = ""
+		})
+		releaseSlot, serr := c.acquireUploadSlot(bgCtx)
+		if serr != nil {
+			if c.deps.Logger != nil {
+				c.deps.Logger.WarnContext(bgCtx, fmt.Sprintf("上传任务排队期间已取消：%s", srcBase), "src", task.SrcPath)
+			}
+			recordUserCanceled("用户已取消 115 排队上传任务")
+			return
+		}
+		pathUnlock, lerr := c.deps.PathMutex.Acquire(bgCtx, rel)
+		if lerr != nil {
+			releaseSlot()
+			recordUserCanceled("用户已取消 115 排队上传任务")
+			return
+		}
+
 		uploadStart := time.Now()
 		if c.deps.Logger != nil {
 			c.deps.Logger.InfoContext(bgCtx, fmt.Sprintf("开始 115 分片上传（第 %d/%d 次）：%s → %s", attempt, maxAttempts, srcBase, cloudPath),
@@ -2021,10 +2066,15 @@ func (c *TransferChain) runAsyncCloud115Upload(
 			RapidOnly:  false,
 			OnProgress: progressCb,
 		})
+		// 单次上传结束立即归还上传并发槽位，确保后续落盘或重试退避休眠绝不霸占槽位
+		releaseSlot()
 		if uerr == nil && upRes != nil {
 			finalOutcome, finalErr = c.finalizeCloud115Upload(bgCtx, task, rel, proj, storageSlug, transferSource, cloudPath, probedInfo, upRes, outcome, startedAt, uploadStart)
+			pathUnlock()
 			return
 		}
+		pathUnlock()
+
 		if errors.Is(uerr, context.Canceled) || bgCtx.Err() != nil {
 			if c.deps.Logger != nil {
 				c.deps.Logger.WarnContext(bgCtx, fmt.Sprintf("已取消 115 分片上传任务（断点已保留）：%s", srcBase), "src", task.SrcPath)

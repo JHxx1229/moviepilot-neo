@@ -974,10 +974,18 @@ func (c *Client) UploadWithOptions(ctx context.Context, targetDir FileItem, loca
 		Percent:    0,
 	})
 
-	// Step 1 & Step 2: 初始化与 700/701 二次挑战
-	initData, err := c.negotiateUploadSession(ctx, localPath, newName, fileSize, targetParam, fileSHA1, filePreID)
-	if err != nil {
-		return nil, err
+	// Step 1 & Step 2: 初始化与 700/701 二次挑战（若刚完成秒传探测且未命中，直接复用短期缓存的 init 会话省去重复 /open/upload/init）
+	var initData *uploadInitData
+	if !opts.RapidOnly {
+		if cached, ok := c.popPendingInitSession(rKey, 2*time.Minute); ok {
+			initData = cached
+		}
+	}
+	if initData == nil {
+		initData, err = c.negotiateUploadSession(ctx, localPath, newName, fileSize, targetParam, fileSHA1, filePreID)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	// Step 3: 秒传命中
@@ -1009,8 +1017,9 @@ func (c *Client) UploadWithOptions(ctx context.Context, targetDir FileItem, loca
 		}, nil
 	}
 
-	// 仅探测秒传模式：未命中时不进入 OSS 分片上传，由上层按延迟等待或跳过策略处理
+	// 仅探测秒传模式：未命中时不进入 OSS 分片上传，暂存 init 会话供紧随其后的实传复用，由上层按延迟等待或跳过策略处理
 	if opts.RapidOnly {
+		c.savePendingInitSession(rKey, *initData)
 		return &UploadOutcome{
 			Rapid:      false,
 			NeedUpload: true,
@@ -1328,6 +1337,55 @@ func verifyOSSCallbackJSON(body []byte) error {
 		return fmt.Errorf("cloud115 OSS 回调未确认成功: %s", firstNonEmptyTip(parsed.Error, parsed.Message))
 	}
 	return nil
+}
+
+func (c *Client) savePendingInitSession(key string, data uploadInitData) {
+	if c == nil || key == "" || data.Bucket == "" || data.Object == "" {
+		return
+	}
+	now := time.Now()
+	c.pendingInitMu.Lock()
+	if c.pendingInits == nil {
+		c.pendingInits = make(map[string]pendingInitSession)
+	}
+	if len(c.pendingInits) >= 256 {
+		cutoff := now.Add(-2 * time.Minute)
+		for k, v := range c.pendingInits {
+			if v.createdAt.Before(cutoff) {
+				delete(c.pendingInits, k)
+			}
+		}
+		if len(c.pendingInits) >= 256 {
+			for k := range c.pendingInits {
+				delete(c.pendingInits, k)
+				if len(c.pendingInits) < 192 {
+					break
+				}
+			}
+		}
+	}
+	c.pendingInits[key] = pendingInitSession{
+		data:      data,
+		createdAt: now,
+	}
+	c.pendingInitMu.Unlock()
+}
+
+func (c *Client) popPendingInitSession(key string, maxAge time.Duration) (*uploadInitData, bool) {
+	if c == nil || key == "" {
+		return nil, false
+	}
+	c.pendingInitMu.Lock()
+	ent, ok := c.pendingInits[key]
+	if ok {
+		delete(c.pendingInits, key)
+	}
+	c.pendingInitMu.Unlock()
+	if !ok || time.Since(ent.createdAt) > maxAge || ent.data.Bucket == "" || ent.data.Object == "" {
+		return nil, false
+	}
+	cp := ent.data
+	return &cp, true
 }
 
 func (c *Client) negotiateUploadSession(ctx context.Context, localPath, targetName string, fileSize int64, targetParam, fileSHA1, filePreID string) (*uploadInitData, error) {

@@ -130,6 +130,8 @@ func TestLoadCloud115RuntimePolicyAndGuardStatePersistence(t *testing.T) {
 	if tier != 1 || cd != 30*time.Second {
 		t.Fatalf("首次限流应进入 L1 30s，实际 tier=%d cd=%v", tier, cd)
 	}
+	// 模拟优雅停机刷盘后再重启恢复
+	cli.Close()
 
 	cliRestarted := cloud115.NewClient(cloud115.Config{StorageSlug: "u115"})
 	defer cliRestarted.Close()

@@ -1634,6 +1634,7 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 				VersionID:      versionID,
 				FileSize:       fileSize,
 				TransferSource: "organize",
+				AsyncUpload:    true,
 				OnAsyncComplete: func(cbCtx context.Context, asyncOut *chain.TransferOutcome, asyncErr error) {
 					if asyncErr == nil && asyncOut != nil && asyncOut.Status {
 						torrentSucceeded.Add(1)
