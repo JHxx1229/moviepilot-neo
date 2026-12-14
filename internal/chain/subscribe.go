@@ -1458,12 +1458,12 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 	}
 	defer releaseSearch()
 
-	// 短持 SubLock 读取初始订阅快照后立即释放锁
+	// 短持 SubLock 轻量读取初始订阅快照（省略巨型 decision_summary）后立即释放锁
 	unlockInit, err := c.deps.SubLock.Acquire(ctx, subID)
 	if err != nil {
 		return nil, err
 	}
-	sub, err := c.deps.Repo.GetSubscribe(ctx, subID)
+	sub, err := c.getSubscribeLite(ctx, subID)
 	unlockInit()
 	if err != nil || sub == nil {
 		return nil, fmt.Errorf("加载订阅 %d 失败: %w", subID, err)
@@ -1520,7 +1520,7 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 			if lerr != nil {
 				return nil, lerr
 			}
-			latest, gerr := c.deps.Repo.GetSubscribe(ctx, subID)
+			latest, gerr := c.getSubscribeLite(ctx, subID)
 			if gerr != nil || latest == nil {
 				unlockLib()
 				if gerr != nil {
@@ -1552,7 +1552,7 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 					return round, nil
 				}
 				if changed {
-					_ = c.rebaseAndSaveWithSnapshotLocked(ctx, latest, libSnap, nil)
+					_ = c.rebaseAndSaveStateOnlyLocked(ctx, latest, libSnap)
 				}
 				unlockLib()
 				sub = latest
@@ -1566,7 +1566,7 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 				}
 			} else {
 				if changed {
-					_ = c.rebaseAndSaveWithSnapshotLocked(ctx, latest, libSnap, nil)
+					_ = c.rebaseAndSaveStateOnlyLocked(ctx, latest, libSnap)
 					if c.deps.Logger != nil {
 						c.deps.Logger.InfoContext(ctx, "已对照媒体库同步订阅缺集状态",
 							"sub_id", latest.ID,
@@ -2572,7 +2572,8 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 		}
 	}
 
-	// 持久化决策追踪卡（短持 SubLock 将本轮状态变迁、回填、优先级与脱敏决策轮次合并到最新行，绝不覆写并发 PUT 与入库回消）
+	// 持久化决策追踪卡（先裁剪至上限再脱敏，避免对将被丢弃的候选做冗余 url.Parse；短持 SubLock 合并写回）
+	round.Candidates = trimRoundCandidates(round.Candidates, MaxDecisionCandidatesPerRound)
 	sanitizedRound := SanitizeDecisionRound(round)
 	unlockSave, lerr := c.deps.SubLock.Acquire(ctx, subID)
 	if lerr != nil {
@@ -2903,6 +2904,18 @@ func (c *SubscribeChain) ProcessRSSBatch(ctx context.Context, torrents []domain.
 	if c.deps.Repo == nil || len(torrents) == 0 {
 		return 0, nil
 	}
+	subs, err := c.listActiveSubscribesLite(ctx)
+	if err != nil {
+		return 0, err
+	}
+	return c.ProcessRSSBatchWithSubs(ctx, torrents, subs)
+}
+
+// ProcessRSSBatchWithSubs 复用调用方已轻量查询的活跃订阅列表执行 RSS 增量匹配，消除单轮内背靠背两次 ListActiveSubscribes。
+func (c *SubscribeChain) ProcessRSSBatchWithSubs(ctx context.Context, torrents []domain.TorrentInfo, subs []*SubscribeRecord) (int, error) {
+	if c.deps.Repo == nil || len(torrents) == 0 || len(subs) == 0 {
+		return 0, nil
+	}
 	startAt := time.Now()
 	now := c.deps.NowFunc()
 
@@ -2926,10 +2939,6 @@ func (c *SubscribeChain) ProcessRSSBatch(ctx context.Context, torrents []domain.
 		return 0, nil
 	}
 
-	subs, err := c.deps.Repo.ListActiveSubscribes(ctx)
-	if err != nil {
-		return 0, err
-	}
 	if c.deps.Logger != nil {
 		c.deps.Logger.DebugContext(ctx, "开始匹配 RSS 增量种子",
 			"count", len(torrents),
@@ -3035,7 +3044,7 @@ func (c *SubscribeChain) expandTotalEpisodeForRSS(ctx context.Context, subID int
 	}
 	defer unlock()
 
-	sub, err := c.deps.Repo.GetSubscribe(ctx, subID)
+	sub, err := c.getSubscribeLite(ctx, subID)
 	if err != nil || sub == nil || sub.Type != domain.MediaTypeTV || sub.TotalEpisode <= 0 {
 		return
 	}
@@ -3087,7 +3096,7 @@ func (c *SubscribeChain) expandTotalEpisodeForRSS(ctx context.Context, subID int
 			"new_total_episode", sub.TotalEpisode,
 		)
 	}
-	_ = c.rebaseAndSaveWithSnapshotLocked(ctx, sub, initSnap, nil)
+	_ = c.rebaseAndSaveStateOnlyLocked(ctx, sub, initSnap)
 }
 
 // HandleIngestEvent 升级 4 + 升级 3：全通道入库自动回消（本地整理 / 115 离线秒移 / 115 分享转存 / LifeEvent）
@@ -3098,11 +3107,11 @@ func (c *SubscribeChain) HandleIngestEvent(ctx context.Context, payload Transfer
 	}
 	var targetSubs []*SubscribeRecord
 	if payload.SubscribeID > 0 {
-		if sub, err := c.deps.Repo.GetSubscribe(ctx, payload.SubscribeID); err == nil && sub != nil {
+		if sub, err := c.getSubscribeLite(ctx, payload.SubscribeID); err == nil && sub != nil {
 			targetSubs = append(targetSubs, sub)
 		}
 	} else if payload.TMDBID > 0 {
-		if all, err := c.deps.Repo.ListActiveSubscribes(ctx); err == nil {
+		if all, err := c.listActiveSubscribesLite(ctx); err == nil {
 			for _, s := range all {
 				if s.TMDBID == payload.TMDBID && (s.Type == domain.MediaTypeMovie || s.Season == payload.Season) {
 					targetSubs = append(targetSubs, s)
@@ -3116,7 +3125,7 @@ func (c *SubscribeChain) HandleIngestEvent(ctx context.Context, payload Transfer
 		if err != nil {
 			continue
 		}
-		sub, gerr := c.deps.Repo.GetSubscribe(ctx, ref.ID)
+		sub, gerr := c.getSubscribeLite(ctx, ref.ID)
 		if gerr != nil || sub == nil {
 			unlock()
 			continue
@@ -3186,7 +3195,7 @@ func (c *SubscribeChain) HandleIngestEvent(ctx context.Context, payload Transfer
 					)
 				}
 			} else {
-				_ = c.rebaseAndSaveWithSnapshotLocked(ctx, sub, initSnap, nil)
+				_ = c.rebaseAndSaveStateOnlyLocked(ctx, sub, initSnap)
 				if c.deps.Logger != nil {
 					c.deps.Logger.InfoContext(ctx, "订阅入库回消完成（保持洗版监控）",
 						"sub_id", sub.ID,
@@ -3198,7 +3207,7 @@ func (c *SubscribeChain) HandleIngestEvent(ctx context.Context, payload Transfer
 				}
 			}
 		} else {
-			_ = c.rebaseAndSaveWithSnapshotLocked(ctx, sub, initSnap, nil)
+			_ = c.rebaseAndSaveStateOnlyLocked(ctx, sub, initSnap)
 			if c.deps.Logger != nil {
 				c.deps.Logger.InfoContext(ctx, "订阅入库自动回消完成",
 					"sub_id", sub.ID,
@@ -3496,7 +3505,7 @@ func (c *SubscribeChain) HandleTransferFailed(ctx context.Context, payload Trans
 			)
 		}
 	}
-	return c.rebaseAndSaveWithSnapshotLocked(opCtx, sub, initSnap, nil)
+	return c.rebaseAndSaveStateOnlyLocked(opCtx, sub, initSnap)
 }
 
 // isTransientCancellationFailure 判断整理失败是否属于任务取消或目标侧环境 IO 故障（磁盘满/权限不足/只读/锁冲突/网络超时）。
@@ -3816,15 +3825,7 @@ func (c *SubscribeChain) findDuplicateSubscribe(ctx context.Context, sub *Subscr
 	if !hasExternalID && wantName == "" {
 		return nil, nil
 	}
-	var (
-		list []*SubscribeRecord
-		err  error
-	)
-	if lister, ok := any(c.deps.Repo).(allSubscribeLister); ok {
-		list, err = lister.ListAllSubscribes(ctx)
-	} else {
-		list, err = c.deps.Repo.ListActiveSubscribes(ctx)
-	}
+	list, err := c.listAllSubscribesLite(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -3875,20 +3876,63 @@ func (c *SubscribeChain) findDuplicateSubscribe(ctx context.Context, sub *Subscr
 	return nil, nil
 }
 
+type liteSubscribeRepo interface {
+	GetSubscribeLite(ctx context.Context, id int64) (*SubscribeRecord, error)
+	ListActiveSubscribesLite(ctx context.Context) ([]*SubscribeRecord, error)
+	ListAllSubscribesLite(ctx context.Context) ([]*SubscribeRecord, error)
+}
+
+type saveSubscribeWithoutDecisionRepo interface {
+	SaveSubscribeWithoutDecision(ctx context.Context, sub *SubscribeRecord) error
+}
+
+func (c *SubscribeChain) getSubscribeLite(ctx context.Context, id int64) (*SubscribeRecord, error) {
+	if c == nil || c.deps.Repo == nil {
+		return nil, nil
+	}
+	if lr, ok := any(c.deps.Repo).(liteSubscribeRepo); ok {
+		return lr.GetSubscribeLite(ctx, id)
+	}
+	return c.deps.Repo.GetSubscribe(ctx, id)
+}
+
+func (c *SubscribeChain) listActiveSubscribesLite(ctx context.Context) ([]*SubscribeRecord, error) {
+	if c == nil || c.deps.Repo == nil {
+		return nil, nil
+	}
+	if lr, ok := any(c.deps.Repo).(liteSubscribeRepo); ok {
+		return lr.ListActiveSubscribesLite(ctx)
+	}
+	return c.deps.Repo.ListActiveSubscribes(ctx)
+}
+
+func (c *SubscribeChain) listAllSubscribesLite(ctx context.Context) ([]*SubscribeRecord, error) {
+	if c == nil || c.deps.Repo == nil {
+		return nil, nil
+	}
+	if lr, ok := any(c.deps.Repo).(liteSubscribeRepo); ok {
+		return lr.ListAllSubscribesLite(ctx)
+	}
+	if lister, ok := any(c.deps.Repo).(allSubscribeLister); ok {
+		return lister.ListAllSubscribes(ctx)
+	}
+	return c.deps.Repo.ListActiveSubscribes(ctx)
+}
+
 // filterProfileProvider 定义可选规则组读取窄接口（由 internal/filter.Engine 自动满足，零跨层依赖）。
 type filterProfileProvider interface {
 	GetProfile(name string) (domain.StructuredFilterProfile, bool)
 }
 
 type subscribeUserSnapshot struct {
-	State            string
-	Keyword          string
-	UserNote         string
-	Quality          string
-	Resolution       string
-	Effect           string
-	Include          string
-	Exclude          string
+	State         string
+	Keyword       string
+	UserNote      string
+	Quality       string
+	Resolution    string
+	Effect        string
+	Include       string
+	Exclude       string
 	ReleaseGroup  string
 	EpisodeOffset string
 	TargetStorage string
@@ -3913,6 +3957,72 @@ func cloneSubscribeUserSnapshot(sub *SubscribeRecord) subscribeUserSnapshot {
 	}
 }
 
+func applyUserSnapshotRebase(sub, latest *SubscribeRecord, initSnap subscribeUserSnapshot) {
+	if sub == nil || latest == nil {
+		return
+	}
+	if latest.State == SubscribeStatePaused || latest.State == SubscribeStatePending {
+		sub.State = latest.State
+	}
+	if latest.Keyword != initSnap.Keyword && sub.Keyword == initSnap.Keyword {
+		sub.Keyword = latest.Keyword
+	}
+	if latest.UserNote != initSnap.UserNote && sub.UserNote == initSnap.UserNote {
+		sub.UserNote = latest.UserNote
+		if sub.Note == nil {
+			sub.Note = make(map[string]any)
+		}
+		if latest.UserNote != "" {
+			sub.Note["user_note"] = latest.UserNote
+		} else {
+			delete(sub.Note, "user_note")
+		}
+	}
+	if latest.Quality != initSnap.Quality && sub.Quality == initSnap.Quality {
+		sub.Quality = latest.Quality
+	}
+	if latest.Resolution != initSnap.Resolution && sub.Resolution == initSnap.Resolution {
+		sub.Resolution = latest.Resolution
+	}
+	if latest.Effect != initSnap.Effect && sub.Effect == initSnap.Effect {
+		sub.Effect = latest.Effect
+	}
+	if latest.Include != initSnap.Include && sub.Include == initSnap.Include {
+		sub.Include = latest.Include
+	}
+	if latest.Exclude != initSnap.Exclude && sub.Exclude == initSnap.Exclude {
+		sub.Exclude = latest.Exclude
+	}
+	if latest.ReleaseGroup != initSnap.ReleaseGroup && sub.ReleaseGroup == initSnap.ReleaseGroup {
+		sub.ReleaseGroup = latest.ReleaseGroup
+	}
+	if latest.EpisodeOffset != initSnap.EpisodeOffset && sub.EpisodeOffset == initSnap.EpisodeOffset {
+		sub.EpisodeOffset = latest.EpisodeOffset
+	}
+	if latest.TargetStorage != initSnap.TargetStorage && sub.TargetStorage == initSnap.TargetStorage {
+		sub.TargetStorage = latest.TargetStorage
+	}
+}
+
+// rebaseAndSaveStateOnlyLocked 用于仅更新订阅状态/缺集/集数进度而不修改 decision_summary 的写回路径：
+// 跳过 decision_summary 的全量读取、反序列化、脱敏与重写，仅保留数据库现有的 decision_summary。
+func (c *SubscribeChain) rebaseAndSaveStateOnlyLocked(
+	ctx context.Context,
+	sub *SubscribeRecord,
+	initSnap subscribeUserSnapshot,
+) error {
+	saver, ok := any(c.deps.Repo).(saveSubscribeWithoutDecisionRepo)
+	if !ok {
+		return c.rebaseAndSaveWithSnapshotLocked(ctx, sub, initSnap, nil)
+	}
+	if latest, err := c.getSubscribeLite(ctx, sub.ID); err == nil && latest != nil {
+		applyUserSnapshotRebase(sub, latest, initSnap)
+	}
+	cleanEmptyMissingSeasonKeys(sub)
+	sub.LastUpdate = c.deps.NowFunc().Format("2006-01-02 15:04:05")
+	return saver.SaveSubscribeWithoutDecision(ctx, sub)
+}
+
 func (c *SubscribeChain) rebaseAndSaveLocked(ctx context.Context, sub *SubscribeRecord) error {
 	return c.rebaseAndSaveWithSnapshotLocked(ctx, sub, subscribeUserSnapshot{}, nil)
 }
@@ -3925,51 +4035,13 @@ func (c *SubscribeChain) rebaseAndSaveWithSnapshotLocked(
 	initSnap subscribeUserSnapshot,
 	appendedRound *DecisionRoundSummary,
 ) error {
+	hadLatestHistory := false
 	if latest, err := c.deps.Repo.GetSubscribe(ctx, sub.ID); err == nil && latest != nil {
-		if latest.State == SubscribeStatePaused || latest.State == SubscribeStatePending {
-			sub.State = latest.State
-		}
-		if latest.Keyword != initSnap.Keyword && sub.Keyword == initSnap.Keyword {
-			sub.Keyword = latest.Keyword
-		}
-		if latest.UserNote != initSnap.UserNote && sub.UserNote == initSnap.UserNote {
-			sub.UserNote = latest.UserNote
-			if sub.Note == nil {
-				sub.Note = make(map[string]any)
-			}
-			if latest.UserNote != "" {
-				sub.Note["user_note"] = latest.UserNote
-			} else {
-				delete(sub.Note, "user_note")
-			}
-		}
-		if latest.Quality != initSnap.Quality && sub.Quality == initSnap.Quality {
-			sub.Quality = latest.Quality
-		}
-		if latest.Resolution != initSnap.Resolution && sub.Resolution == initSnap.Resolution {
-			sub.Resolution = latest.Resolution
-		}
-		if latest.Effect != initSnap.Effect && sub.Effect == initSnap.Effect {
-			sub.Effect = latest.Effect
-		}
-		if latest.Include != initSnap.Include && sub.Include == initSnap.Include {
-			sub.Include = latest.Include
-		}
-		if latest.Exclude != initSnap.Exclude && sub.Exclude == initSnap.Exclude {
-			sub.Exclude = latest.Exclude
-		}
-		if latest.ReleaseGroup != initSnap.ReleaseGroup && sub.ReleaseGroup == initSnap.ReleaseGroup {
-			sub.ReleaseGroup = latest.ReleaseGroup
-		}
-		if latest.EpisodeOffset != initSnap.EpisodeOffset && sub.EpisodeOffset == initSnap.EpisodeOffset {
-			sub.EpisodeOffset = latest.EpisodeOffset
-		}
-		if latest.TargetStorage != initSnap.TargetStorage && sub.TargetStorage == initSnap.TargetStorage {
-			sub.TargetStorage = latest.TargetStorage
-		}
+		applyUserSnapshotRebase(sub, latest, initSnap)
 
-		// 关键并发保护：保留 latest.DecisionSummary 中由外部并发写入的轮次（如测试或强放写入），再合入本轮新增
+		// 关键并发保护：保留 latest.DecisionSummary 中由外部并发写入的历史轮次（落盘时已脱敏，无需重复脱敏全部历史），仅脱敏新合入轮次
 		if latest.DecisionSummary != nil && len(latest.DecisionSummary.Rounds) > 0 {
+			hadLatestHistory = true
 			ensureDecisionHistory(sub)
 			merged := make([]DecisionRoundSummary, 0, len(latest.DecisionSummary.Rounds)+1)
 			seen := make(map[string]bool, len(latest.DecisionSummary.Rounds)+len(sub.DecisionSummary.Rounds))
@@ -3986,12 +4058,14 @@ func (c *SubscribeChain) rebaseAndSaveWithSnapshotLocked(
 				if r.RoundID != "" {
 					seen[r.RoundID] = true
 				}
-				merged = append(merged, r)
+				cp := r
+				cp.Candidates = trimRoundCandidates(cp.Candidates, MaxDecisionCandidatesPerRound)
+				merged = append(merged, *SanitizeDecisionRound(&cp))
 			}
 			if appendedRound != nil && appendedRound.RoundID != "" && !seen[appendedRound.RoundID] {
 				cp := *appendedRound
 				cp.Candidates = trimRoundCandidates(cp.Candidates, MaxDecisionCandidatesPerRound)
-				merged = append(merged, cp)
+				merged = append(merged, *SanitizeDecisionRound(&cp))
 			}
 			if len(merged) > MaxDecisionRounds {
 				merged = merged[len(merged)-MaxDecisionRounds:]
@@ -4003,7 +4077,9 @@ func (c *SubscribeChain) rebaseAndSaveWithSnapshotLocked(
 		}
 	}
 	cleanEmptyMissingSeasonKeys(sub)
-	sub.DecisionSummary = SanitizeDecisionHistory(sub.DecisionSummary)
+	if !hadLatestHistory && sub.DecisionSummary != nil {
+		sub.DecisionSummary = SanitizeDecisionHistory(sub.DecisionSummary)
+	}
 	sub.LastUpdate = c.deps.NowFunc().Format("2006-01-02 15:04:05")
 	return c.deps.Repo.SaveSubscribe(ctx, sub)
 }
@@ -7035,7 +7111,7 @@ func (c *SubscribeChain) SyncActiveSubscribesWithLibrary(ctx context.Context) (u
 	if c == nil || c.deps.Repo == nil || c.deps.LibraryChecker == nil {
 		return 0, 0
 	}
-	subs, err := c.deps.Repo.ListActiveSubscribes(ctx)
+	subs, err := c.listActiveSubscribesLite(ctx)
 	if err != nil {
 		return 0, 0
 	}
@@ -7054,7 +7130,7 @@ func (c *SubscribeChain) SyncActiveSubscribesWithLibrary(ctx context.Context) (u
 		if lerr != nil {
 			continue
 		}
-		sub, gerr := c.deps.Repo.GetSubscribe(ctx, ref.ID)
+		sub, gerr := c.getSubscribeLite(ctx, ref.ID)
 		if gerr != nil || sub == nil || sub.SkipLibraryCheck {
 			unlock()
 			continue
@@ -7079,7 +7155,7 @@ func (c *SubscribeChain) SyncActiveSubscribesWithLibrary(ctx context.Context) (u
 			}
 		}
 		if changed {
-			if serr := c.rebaseAndSaveWithSnapshotLocked(ctx, sub, initSnap, nil); serr == nil {
+			if serr := c.rebaseAndSaveStateOnlyLocked(ctx, sub, initSnap); serr == nil {
 				updated++
 			}
 		}

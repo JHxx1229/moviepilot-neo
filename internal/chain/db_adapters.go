@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 	"time"
 
@@ -53,62 +54,49 @@ func (r *DBSiteRepository) WithBundleRegistry(reg *indexer.BundleRegistry) *DBSi
 }
 
 func (r *DBSiteRepository) ListActiveSites(ctx context.Context) ([]indexer.RuntimeSiteConfig, error) {
-	rows, err := r.db.Query(ctx, `
-		SELECT id, name, domain, url, pri, rss, cookie, ua, apikey, token,
-		       proxy, filter, render, public, limit_interval, limit_count,
-		       limit_seconds, timeout, is_active, downloader
-		FROM site
-		WHERE is_active = ?
-		ORDER BY pri ASC, id ASC`, true)
+	rows, err := r.db.ListSites(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-
-	var out []indexer.RuntimeSiteConfig
-	for rows.Next() {
-		var (
-			cfg                                                                  indexer.RuntimeSiteConfig
-			domainStr, rss, cookie, ua, apikey, token, filterStr, downloaderStr  sql.NullString
-			pri, proxyInt, renderInt, pubInt, limInt, limCnt, limSec, timeoutInt sql.NullInt64
-			isActive                                                             sql.NullBool
-		)
-		if err := rows.Scan(
-			&cfg.ID, &cfg.Name, &domainStr, &cfg.URL, &pri, &rss, &cookie, &ua, &apikey, &token,
-			&proxyInt, &filterStr, &renderInt, &pubInt, &limInt, &limCnt,
-			&limSec, &timeoutInt, &isActive, &downloaderStr,
-		); err != nil {
-			return nil, err
+	out := make([]indexer.RuntimeSiteConfig, 0, len(rows))
+	for _, row := range rows {
+		if !row.IsActive {
+			continue
 		}
-		cfg.Domain = domainStr.String
-		cfg.Pri = int(pri.Int64)
-		cfg.RSS = rss.String
-		cfg.Cookie = cookie.String
-		cfg.UA = ua.String
-		cfg.APIKey = apikey.String
-		cfg.Token = token.String
-		cfg.Proxy = proxyInt.Int64 != 0
-		cfg.Filter = filterStr.String
-		cfg.Render = renderInt.Int64 != 0
-		cfg.Public = pubInt.Int64 != 0
+		cfg := indexer.RuntimeSiteConfig{
+			ID:            row.ID,
+			Name:          row.Name,
+			Domain:        row.Domain,
+			URL:           row.URL,
+			Pri:           row.Pri,
+			RSS:           row.RSS,
+			Cookie:        row.Cookie,
+			UA:            row.UA,
+			APIKey:        row.APIKey,
+			Token:         row.Token,
+			Proxy:         row.Proxy != 0,
+			Filter:        row.Filter,
+			Render:        row.Render != 0,
+			Public:        row.Public != 0,
+			LimitInterval: row.LimitInterval,
+			LimitCount:    row.LimitCount,
+			LimitSeconds:  row.LimitSeconds,
+			Timeout:       row.Timeout,
+			IsActive:      row.IsActive,
+			Downloader:    row.Downloader,
+		}
 		if !cfg.Public && len(r.publicCache) > 0 {
 			norm := indexer.NormalizeDomain(firstNonEmptyStr(cfg.Domain, cfg.URL))
 			if r.publicCache[norm] {
 				cfg.Public = true
 			}
 		}
-		cfg.LimitInterval = int(limInt.Int64)
-		cfg.LimitCount = int(limCnt.Int64)
-		cfg.LimitSeconds = int(limSec.Int64)
-		cfg.Timeout = int(timeoutInt.Int64)
 		if cfg.Timeout <= 0 {
 			cfg.Timeout = 15
 		}
-		cfg.IsActive = !isActive.Valid || isActive.Bool
-		cfg.Downloader = downloaderStr.String
 		out = append(out, cfg)
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 func (r *DBSiteRepository) UpdateSiteCredentials(ctx context.Context, siteID int64, cookie, ua string) error {
@@ -162,7 +150,99 @@ const subscribeSelectCols = `
 	save_path, search_imdbid, skip_library_check, include_variants, include_variant_types,
 	include, exclude, quality, resolution, effect, media_category, filter_groups, episode_group`
 
+// subscribeLiteSelectCols 省略巨型 decision_summary JSON 列，供定时任务、RSS 匹配、日历、入库回消等无需决策明细的路径零开销读取。
+const subscribeLiteSelectCols = `
+	id, name, year, type, keyword, tmdbid, imdbid, doubanid, bangumiid, season,
+	poster, backdrop, description, vote, custom_words,
+	total_episode, start_episode, lack_episode, note, state, last_update, date,
+	username, sites, downloader, best_version, best_version_full, current_priority,
+	episode_priority, version_rules, version_progress, version_mode,
+	save_path, search_imdbid, skip_library_check, include_variants, include_variant_types,
+	include, exclude, quality, resolution, effect, media_category, filter_groups, episode_group`
+
+type subscribeScanMode int
+
+const (
+	subscribeScanFull subscribeScanMode = iota
+	subscribeScanLite
+	subscribeScanCompactDecision
+)
+
+// compactDecisionRoundStruct 跳过巨型 candidates 数组反序列化，仅供列表视图卡片展示轮次计数与统计摘要。
+type compactDecisionRoundStruct struct {
+	RoundID            string    `json:"round_id"`
+	Trigger            string    `json:"trigger"`
+	Timestamp          time.Time `json:"timestamp"`
+	TotalFound         int       `json:"total_found"`
+	SelectedCount      int       `json:"selected_count"`
+	RejectedL1Count    int       `json:"rejected_l1_count"`
+	RejectedBlacklist  int       `json:"rejected_blacklist_count"`
+	CoveredInFlight    int       `json:"covered_inflight_count"`
+	CoveredExisting    int       `json:"covered_existing_count"`
+	DeltaInsufficient  int       `json:"delta_insufficient_count"`
+	FoldedBySeasonPack int       `json:"folded_by_season_pack_count"`
+	SeasonPackUsed     bool      `json:"season_pack_used,omitempty"`
+	SkipReason         string    `json:"skip_reason,omitempty"`
+}
+
+type compactDecisionHistoryStruct struct {
+	Rounds   []compactDecisionRoundStruct `json:"rounds"`
+	HoldMode bool                         `json:"hold_mode,omitempty"`
+}
+
+func extractIntSliceFromAny(raw any) []int {
+	arr, ok := raw.([]any)
+	if !ok || len(arr) == 0 {
+		return nil
+	}
+	out := make([]int, 0, len(arr))
+	for _, item := range arr {
+		out = append(out, toIntAny(item))
+	}
+	return out
+}
+
+func extractIntSliceMapFromAny(raw any) map[string][]int {
+	m, ok := raw.(map[string]any)
+	if !ok || len(m) == 0 {
+		return nil
+	}
+	out := make(map[string][]int, len(m))
+	for k, v := range m {
+		if arr, ok := v.([]any); ok {
+			eps := make([]int, 0, len(arr))
+			for _, item := range arr {
+				eps = append(eps, toIntAny(item))
+			}
+			out[k] = eps
+		} else if v == nil {
+			out[k] = nil
+		}
+	}
+	return out
+}
+
+func extractIntStringMapFromAny(raw any) map[int]string {
+	m, ok := raw.(map[string]any)
+	if !ok || len(m) == 0 {
+		return nil
+	}
+	out := make(map[int]string, len(m))
+	for k, v := range m {
+		if n, err := strconv.Atoi(strings.TrimSpace(k)); err == nil {
+			if s, ok := v.(string); ok {
+				out[n] = s
+			}
+		}
+	}
+	return out
+}
+
 func scanSubscribeRow(row interface{ Scan(...any) error }) (*SubscribeRecord, error) {
+	return scanSubscribeRowWithMode(row, subscribeScanFull)
+}
+
+func scanSubscribeRowWithMode(row interface{ Scan(...any) error }, mode subscribeScanMode) (*SubscribeRecord, error) {
 	var (
 		rec                                                                                                  SubscribeRecord
 		year, mtype, keyword, imdb, douban, poster, backdrop, desc, customWords                              sql.NullString
@@ -172,16 +252,29 @@ func scanSubscribeRow(row interface{ Scan(...any) error }) (*SubscribeRecord, er
 		tmdbID, bangumiID, season, totalEp, startEp, lackEp, bestVer, bestVerFull, curPri, searchIMDB, skipL sql.NullInt64
 		incVar                                                                                               sql.NullInt64
 		vote                                                                                                 sql.NullFloat64
+		err                                                                                                  error
 	)
-	err := row.Scan(
-		&rec.ID, &rec.Name, &year, &mtype, &keyword, &tmdbID, &imdb, &douban, &bangumiID, &season,
-		&poster, &backdrop, &desc, &vote, &customWords,
-		&totalEp, &startEp, &lackEp, &noteRaw, &rec.State, &lastUpdate, &createdDate,
-		&username, &sitesRaw, &downloader, &bestVer, &bestVerFull, &curPri,
-		&epPriRaw, &verRulesRaw, &verProgRaw, &decSumRaw, &verMode,
-		&savePath, &searchIMDB, &skipL, &incVar, &incVarTypesRaw,
-		&inc, &exc, &qual, &res, &eff, &mediaCat, &filterGroupsRaw, &epGroup,
-	)
+	if mode == subscribeScanLite {
+		err = row.Scan(
+			&rec.ID, &rec.Name, &year, &mtype, &keyword, &tmdbID, &imdb, &douban, &bangumiID, &season,
+			&poster, &backdrop, &desc, &vote, &customWords,
+			&totalEp, &startEp, &lackEp, &noteRaw, &rec.State, &lastUpdate, &createdDate,
+			&username, &sitesRaw, &downloader, &bestVer, &bestVerFull, &curPri,
+			&epPriRaw, &verRulesRaw, &verProgRaw, &verMode,
+			&savePath, &searchIMDB, &skipL, &incVar, &incVarTypesRaw,
+			&inc, &exc, &qual, &res, &eff, &mediaCat, &filterGroupsRaw, &epGroup,
+		)
+	} else {
+		err = row.Scan(
+			&rec.ID, &rec.Name, &year, &mtype, &keyword, &tmdbID, &imdb, &douban, &bangumiID, &season,
+			&poster, &backdrop, &desc, &vote, &customWords,
+			&totalEp, &startEp, &lackEp, &noteRaw, &rec.State, &lastUpdate, &createdDate,
+			&username, &sitesRaw, &downloader, &bestVer, &bestVerFull, &curPri,
+			&epPriRaw, &verRulesRaw, &verProgRaw, &decSumRaw, &verMode,
+			&savePath, &searchIMDB, &skipL, &incVar, &incVarTypesRaw,
+			&inc, &exc, &qual, &res, &eff, &mediaCat, &filterGroupsRaw, &epGroup,
+		)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -230,10 +323,40 @@ func scanSubscribeRow(row interface{ Scan(...any) error }) (*SubscribeRecord, er
 	unmarshalNullJSON(verProgRaw, &rec.VersionProgress)
 	unmarshalNullJSON(incVarTypesRaw, &rec.IncludeVariantTypes)
 	unmarshalNullJSON(filterGroupsRaw, &rec.FilterGroups)
-	if decSumRaw.Valid && strings.TrimSpace(decSumRaw.String) != "" {
-		var hist SubscribeDecisionHistory
-		if json.Unmarshal([]byte(decSumRaw.String), &hist) == nil {
-			rec.DecisionSummary = &hist
+	if mode != subscribeScanLite && decSumRaw.Valid && strings.TrimSpace(decSumRaw.String) != "" {
+		if mode == subscribeScanCompactDecision {
+			var compact compactDecisionHistoryStruct
+			if json.Unmarshal([]byte(decSumRaw.String), &compact) == nil {
+				hist := &SubscribeDecisionHistory{
+					HoldMode: compact.HoldMode,
+				}
+				if len(compact.Rounds) > 0 {
+					hist.Rounds = make([]DecisionRoundSummary, len(compact.Rounds))
+					for i, r := range compact.Rounds {
+						hist.Rounds[i] = DecisionRoundSummary{
+							RoundID:            r.RoundID,
+							Trigger:            r.Trigger,
+							Timestamp:          r.Timestamp,
+							TotalFound:         r.TotalFound,
+							SelectedCount:      r.SelectedCount,
+							RejectedL1Count:    r.RejectedL1Count,
+							RejectedBlacklist:  r.RejectedBlacklist,
+							CoveredInFlight:    r.CoveredInFlight,
+							CoveredExisting:    r.CoveredExisting,
+							DeltaInsufficient:  r.DeltaInsufficient,
+							FoldedBySeasonPack: r.FoldedBySeasonPack,
+							SeasonPackUsed:     r.SeasonPackUsed,
+							SkipReason:         r.SkipReason,
+						}
+					}
+				}
+				rec.DecisionSummary = hist
+			}
+		} else {
+			var hist SubscribeDecisionHistory
+			if json.Unmarshal([]byte(decSumRaw.String), &hist) == nil {
+				rec.DecisionSummary = &hist
+			}
 		}
 	}
 	if noteRaw.Valid && strings.TrimSpace(noteRaw.String) != "" {
@@ -279,16 +402,13 @@ func scanSubscribeRow(row interface{ Scan(...any) error }) (*SubscribeRecord, er
 					rec.TargetStorage = strings.TrimSpace(ts)
 				}
 				if rawMissing, ok := noteObj["missing_episodes"]; ok {
-					b, _ := json.Marshal(rawMissing)
-					_ = json.Unmarshal(b, &rec.MissingEpisodes)
+					rec.MissingEpisodes = extractIntSliceMapFromAny(rawMissing)
 				}
 				if rawComp, ok := noteObj["completed_episodes"]; ok {
-					b, _ := json.Marshal(rawComp)
-					_ = json.Unmarshal(b, &rec.CompletedEpisodes)
+					rec.CompletedEpisodes = extractIntSliceFromAny(rawComp)
 				}
 				if rawRel, ok := noteObj["existing_rel_paths"]; ok {
-					b, _ := json.Marshal(rawRel)
-					_ = json.Unmarshal(b, &rec.ExistingRelPaths)
+					rec.ExistingRelPaths = extractIntStringMapFromAny(rawRel)
 				}
 			} else {
 				// 兼容存量纯文本备注
@@ -307,33 +427,63 @@ func (r *DBSubscribeRepository) GetSubscribe(ctx context.Context, id int64) (*Su
 	return rec, err
 }
 
+// GetSubscribeLite 查询单条订阅记录（省略巨型 decision_summary 列）。
+func (r *DBSubscribeRepository) GetSubscribeLite(ctx context.Context, id int64) (*SubscribeRecord, error) {
+	rec, err := scanSubscribeRowWithMode(r.db.QueryRow(ctx, `SELECT `+subscribeLiteSelectCols+` FROM subscribe WHERE id = ? LIMIT 1`, id), subscribeScanLite)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return rec, err
+}
+
 func (r *DBSubscribeRepository) ListActiveSubscribes(ctx context.Context) ([]*SubscribeRecord, error) {
-	rows, err := r.db.Query(ctx, `SELECT `+subscribeSelectCols+` FROM subscribe WHERE state IN ('N', 'R', 'H') ORDER BY id ASC`)
-	if err != nil {
-		return nil, err
+	return r.listSubscribesQuery(ctx, `SELECT `+subscribeSelectCols+` FROM subscribe WHERE state IN ('N', 'R', 'H') ORDER BY id ASC`, subscribeScanFull)
+}
+
+// ListActiveSubscribesLite 查询活跃订阅（N/R/H），跳过巨型 decision_summary 列读取与反序列化。
+func (r *DBSubscribeRepository) ListActiveSubscribesLite(ctx context.Context) ([]*SubscribeRecord, error) {
+	return r.listSubscribesQuery(ctx, `SELECT `+subscribeLiteSelectCols+` FROM subscribe WHERE state IN ('N', 'R', 'H') ORDER BY id ASC`, subscribeScanLite)
+}
+
+// ListSubscribesByStatesLite 按指定状态集合轻量查询订阅（省略 decision_summary），供 JobNewSubscribeSearch / JobSubscribeSearch 使用。
+func (r *DBSubscribeRepository) ListSubscribesByStatesLite(ctx context.Context, states ...string) ([]*SubscribeRecord, error) {
+	if len(states) == 0 {
+		return nil, nil
 	}
-	defer rows.Close()
-	var out []*SubscribeRecord
-	for rows.Next() {
-		rec, err := scanSubscribeRow(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, rec)
+	placeholders := make([]string, len(states))
+	args := make([]any, len(states))
+	for i, s := range states {
+		placeholders[i] = "?"
+		args[i] = s
 	}
-	return out, rows.Err()
+	q := `SELECT ` + subscribeLiteSelectCols + ` FROM subscribe WHERE state IN (` + strings.Join(placeholders, ",") + `) ORDER BY id ASC`
+	return r.listSubscribesQuery(ctx, q, subscribeScanLite, args...)
 }
 
 // ListAllSubscribes 查询全部未归档订阅（N/R/H/S/P 全部返回给前端列表与日历，暂停后绝不消失）。
 func (r *DBSubscribeRepository) ListAllSubscribes(ctx context.Context) ([]*SubscribeRecord, error) {
-	rows, err := r.db.Query(ctx, `SELECT `+subscribeSelectCols+` FROM subscribe ORDER BY id ASC`)
+	return r.listSubscribesQuery(ctx, `SELECT `+subscribeSelectCols+` FROM subscribe ORDER BY id ASC`, subscribeScanFull)
+}
+
+// ListAllSubscribesLite 查询全部未归档订阅（省略 decision_summary），供日历、热门标记与判重使用。
+func (r *DBSubscribeRepository) ListAllSubscribesLite(ctx context.Context) ([]*SubscribeRecord, error) {
+	return r.listSubscribesQuery(ctx, `SELECT `+subscribeLiteSelectCols+` FROM subscribe ORDER BY id ASC`, subscribeScanLite)
+}
+
+// ListAllSubscribesCompactDecisions 查询全部未归档订阅，仅反序列化决策历史轮次统计摘要并跳过巨型 candidates 数组。
+func (r *DBSubscribeRepository) ListAllSubscribesCompactDecisions(ctx context.Context) ([]*SubscribeRecord, error) {
+	return r.listSubscribesQuery(ctx, `SELECT `+subscribeSelectCols+` FROM subscribe ORDER BY id ASC`, subscribeScanCompactDecision)
+}
+
+func (r *DBSubscribeRepository) listSubscribesQuery(ctx context.Context, query string, mode subscribeScanMode, args ...any) ([]*SubscribeRecord, error) {
+	rows, err := r.db.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []*SubscribeRecord
 	for rows.Next() {
-		rec, err := scanSubscribeRow(rows)
+		rec, err := scanSubscribeRowWithMode(rows, mode)
 		if err != nil {
 			return nil, err
 		}
@@ -416,6 +566,39 @@ func (r *DBSubscribeRepository) SaveSubscribe(ctx context.Context, sub *Subscrib
 		sub.LackEpisode, noteStr, sub.State, sub.LastUpdate, marshalJSONStr(sub.Sites), sub.Downloader,
 		boolToInt(sub.BestVersion), boolToInt(sub.BestVersionFull), sub.CurrentPriority, marshalJSONStr(sub.EpisodePriority),
 		marshalJSONStr(sub.VersionRules), marshalJSONStr(sub.VersionProgress), marshalJSONStr(sub.DecisionSummary), sub.VersionMode,
+		sub.SavePath, boolToInt(sub.SearchIMDBID), boolToInt(sub.SkipLibraryCheck), boolToInt(sub.IncludeVariants),
+		marshalJSONStr(sub.IncludeVariantTypes), sub.Include, sub.Exclude, sub.Quality, sub.Resolution,
+		sub.Effect, sub.MediaCategory, marshalJSONStr(sub.FilterGroups), epGroupArg,
+		sub.ID,
+	)
+	return err
+}
+
+// SaveSubscribeWithoutDecision 更新订阅主体字段但保留数据库现有的 decision_summary 列，避免普通状态/缺集更新重写巨型决策 JSON。
+func (r *DBSubscribeRepository) SaveSubscribeWithoutDecision(ctx context.Context, sub *SubscribeRecord) error {
+	noteStr := encodeSubscribeNote(sub)
+	var epGroupArg any
+	if sub.EpisodeGroup != nil {
+		epGroupArg = *sub.EpisodeGroup
+	}
+	_, err := r.db.Exec(ctx, `
+		UPDATE subscribe SET
+			name = ?, year = ?, type = ?, keyword = ?, tmdbid = ?, imdbid = ?, doubanid = ?, bangumiid = ?, season = ?,
+			poster = ?, backdrop = ?, description = ?, vote = ?, custom_words = ?,
+			total_episode = ?, start_episode = ?,
+			lack_episode = ?, note = ?, state = ?, last_update = ?, sites = ?, downloader = ?,
+			best_version = ?, best_version_full = ?, current_priority = ?, episode_priority = ?,
+			version_rules = ?, version_progress = ?, version_mode = ?,
+			save_path = ?, search_imdbid = ?, skip_library_check = ?, include_variants = ?,
+			include_variant_types = ?, include = ?, exclude = ?, quality = ?, resolution = ?,
+			effect = ?, media_category = ?, filter_groups = ?, episode_group = ?
+		WHERE id = ?`,
+		sub.Name, sub.Year, string(sub.Type), sub.Keyword, sub.TMDBID, sub.IMDBID, sub.DoubanID, sub.BangumiID, sub.Season,
+		sub.Poster, sub.Backdrop, sub.Description, sub.Vote, sub.CustomWords,
+		sub.TotalEpisode, sub.StartEpisode,
+		sub.LackEpisode, noteStr, sub.State, sub.LastUpdate, marshalJSONStr(sub.Sites), sub.Downloader,
+		boolToInt(sub.BestVersion), boolToInt(sub.BestVersionFull), sub.CurrentPriority, marshalJSONStr(sub.EpisodePriority),
+		marshalJSONStr(sub.VersionRules), marshalJSONStr(sub.VersionProgress), sub.VersionMode,
 		sub.SavePath, boolToInt(sub.SearchIMDBID), boolToInt(sub.SkipLibraryCheck), boolToInt(sub.IncludeVariants),
 		marshalJSONStr(sub.IncludeVariantTypes), sub.Include, sub.Exclude, sub.Quality, sub.Resolution,
 		sub.Effect, sub.MediaCategory, marshalJSONStr(sub.FilterGroups), epGroupArg,

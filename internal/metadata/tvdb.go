@@ -39,9 +39,10 @@ type TVDBClient struct {
 	tokenTTL time.Duration
 	client   *http.Client
 
-	mu        sync.Mutex
-	jwtToken  string
-	expiresAt time.Time
+	mu             sync.RWMutex
+	tokenRefreshMu sync.Mutex
+	jwtToken       string
+	expiresAt      time.Time
 }
 
 // NewTVDBClient 构造 TVDB v4 客户端。
@@ -69,9 +70,10 @@ func (c *TVDBClient) IsConfigured() bool {
 	if c == nil {
 		return false
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.apiKey != ""
+	c.mu.RLock()
+	ok := c.apiKey != ""
+	c.mu.RUnlock()
+	return ok
 }
 
 // SetAPIKey 并发安全地热更新 TVDB v4 API Key 并清空旧 JWT 缓存。
@@ -100,9 +102,9 @@ func (c *TVDBClient) SetHTTPClient(hc *http.Client) {
 }
 
 func (c *TVDBClient) httpClientSnapshot() *http.Client {
-	c.mu.Lock()
+	c.mu.RLock()
 	hc := c.client
-	c.mu.Unlock()
+	c.mu.RUnlock()
 	if hc == nil {
 		return &http.Client{Timeout: 20 * time.Second}
 	}
@@ -110,38 +112,56 @@ func (c *TVDBClient) httpClientSnapshot() *http.Client {
 }
 
 func (c *TVDBClient) ensureToken(ctx context.Context, forceRefresh bool) (string, error) {
-	if !c.IsConfigured() {
-		return "", errors.New("TVDB API Key 未配置")
-	}
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
+	// 快速路径：短持读锁检查现有 JWT 是否仍有效，避免阻塞 IsConfigured 等并发只读访问
+	c.mu.RLock()
 	if c.apiKey == "" {
+		c.mu.RUnlock()
 		return "", errors.New("TVDB API Key 未配置")
 	}
 	if !forceRefresh && c.jwtToken != "" && time.Now().Before(c.expiresAt) {
-		return c.jwtToken, nil
+		tok := c.jwtToken
+		c.mu.RUnlock()
+		return tok, nil
 	}
+	c.mu.RUnlock()
 
-	bodyMap := map[string]string{"apikey": c.apiKey}
-	if c.pin != "" {
-		bodyMap["pin"] = c.pin
+	// 仅串行化登录刷新流程，全过程不持 c.mu，避免 20s 登录请求卡住 IsConfigured/SetHTTPClient
+	c.tokenRefreshMu.Lock()
+	defer c.tokenRefreshMu.Unlock()
+
+	c.mu.RLock()
+	apiKey := c.apiKey
+	pin := c.pin
+	baseURL := c.baseURL
+	tokenTTL := c.tokenTTL
+	cli := c.client
+	if apiKey == "" {
+		c.mu.RUnlock()
+		return "", errors.New("TVDB API Key 未配置")
+	}
+	if !forceRefresh && c.jwtToken != "" && time.Now().Before(c.expiresAt) {
+		tok := c.jwtToken
+		c.mu.RUnlock()
+		return tok, nil
+	}
+	c.mu.RUnlock()
+
+	bodyMap := map[string]string{"apikey": apiKey}
+	if pin != "" {
+		bodyMap["pin"] = pin
 	}
 	rawReq, err := json.Marshal(bodyMap)
 	if err != nil {
 		return "", errors.New("TVDB 登录请求序列化失败")
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/login", bytes.NewReader(rawReq))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/login", bytes.NewReader(rawReq))
 	if err != nil {
 		return "", errors.New("TVDB 登录请求构造失败")
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 
-	// token 已持有 c.mu.Lock()，直接读取当前 c.client 避免锁重入
-	cli := c.client
 	if cli == nil {
 		cli = &http.Client{Timeout: 20 * time.Second}
 	}
@@ -168,9 +188,15 @@ func (c *TVDBClient) ensureToken(ctx context.Context, forceRefresh bool) (string
 	if err := json.Unmarshal(rawResp, &parsed); err != nil || strings.TrimSpace(parsed.Data.Token) == "" {
 		return "", errors.New("TVDB 登录响应缺少有效 JWT token")
 	}
-	c.jwtToken = strings.TrimSpace(parsed.Data.Token)
-	c.expiresAt = time.Now().Add(c.tokenTTL)
-	return c.jwtToken, nil
+	newTok := strings.TrimSpace(parsed.Data.Token)
+
+	c.mu.Lock()
+	if c.apiKey == apiKey {
+		c.jwtToken = newTok
+		c.expiresAt = time.Now().Add(tokenTTL)
+	}
+	c.mu.Unlock()
+	return newTok, nil
 }
 
 func (c *TVDBClient) getJSON(ctx context.Context, reqPath string, query url.Values, dest any) error {

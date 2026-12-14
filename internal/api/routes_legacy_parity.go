@@ -2425,9 +2425,7 @@ func (s *Server) handleSystemCacheStats(w http.ResponseWriter, _ *http.Request) 
 		hitRate = float64(st.Hits) / float64(total)
 	}
 
-	s.lastSearchMu.RLock()
-	lastSearchCount := len(s.lastSearch)
-	s.lastSearchMu.RUnlock()
+	lastSearchCount := s.lastSearchCount()
 
 	s.subCalMu.RLock()
 	subCalCount := len(s.subCalItems)
@@ -2487,10 +2485,7 @@ func (s *Server) handleSystemCacheClear(w http.ResponseWriter, r *http.Request) 
 			s.deps.Metadata.ClearRecognizeCache()
 		}
 		s.invalidateSubscribeCalendarCache()
-		s.lastSearchMu.Lock()
-		removed += len(s.lastSearch)
-		s.lastSearch = nil
-		s.lastSearchMu.Unlock()
+		removed += s.clearLastSearch()
 		prefix = "all"
 
 	case "calendar", "cal", "cal:":
@@ -2509,10 +2504,7 @@ func (s *Server) handleSystemCacheClear(w http.ResponseWriter, r *http.Request) 
 		if s.deps.Cache != nil {
 			removed += s.deps.Cache.DeleteByPrefix("search:")
 		}
-		s.lastSearchMu.Lock()
-		removed += len(s.lastSearch)
-		s.lastSearch = nil
-		s.lastSearchMu.Unlock()
+		removed += s.clearLastSearch()
 
 	case "recognize", "recog", "recog:", "tmdb":
 		if s.deps.Cache != nil {

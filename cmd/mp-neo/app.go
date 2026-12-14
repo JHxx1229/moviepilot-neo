@@ -1055,7 +1055,7 @@ func registerBuiltinSchedulerJobs(
 			)
 			rssDisabled := isSubscribeRSSDisabled(ctx, cfgMgr, database)
 			if siteChain != nil && subRepo != nil && !rssDisabled {
-				subs, err := subRepo.ListActiveSubscribes(ctx)
+				subs, err := subRepo.ListActiveSubscribesLite(ctx)
 				if err == nil {
 					activeSubs = len(subs)
 				}
@@ -1073,7 +1073,7 @@ func registerBuiltinSchedulerJobs(
 								if report != nil {
 									report(70, fmt.Sprintf("正在匹配 %d 条 RSS 种子", len(torrents)), nil)
 								}
-								if matched, perr := subChain.ProcessRSSBatch(ctx, torrents); perr == nil {
+								if matched, perr := subChain.ProcessRSSBatchWithSubs(ctx, torrents, subs); perr == nil {
 									dispatched = matched
 								}
 							}
@@ -1110,16 +1110,10 @@ func registerBuiltinSchedulerJobs(
 				})
 				return nil
 			}
-			subs, err := subRepo.ListActiveSubscribes(ctx)
+			// 遍历 Running('R') 与完结洗版待机 Hold('H')，轻量查询省略巨型 decision_summary
+			eligible, err := subRepo.ListSubscribesByStatesLite(ctx, chain.SubscribeStateRunning, chain.SubscribeStateHold)
 			if err != nil {
 				return err
-			}
-			eligible := make([]*chain.SubscribeRecord, 0, len(subs))
-			for _, sub := range subs {
-				// 遍历 Running('R') 与完结洗版待机 Hold('H')，统一走纯定时补搜（trigger="schedule"）
-				if sub.State == chain.SubscribeStateRunning || sub.State == chain.SubscribeStateHold {
-					eligible = append(eligible, sub)
-				}
 			}
 			var (
 				checked  int
@@ -1204,16 +1198,14 @@ func registerBuiltinSchedulerJobs(
 			if subChain == nil || subRepo == nil {
 				return nil
 			}
-			subs, err := subRepo.ListActiveSubscribes(ctx)
+			// 仅轻量查询 state='N'，避免每 5 分钟全量加载并反序列化所有活跃订阅的 decision_summary
+			subs, err := subRepo.ListSubscribesByStatesLite(ctx, chain.SubscribeStateNew)
 			if err != nil {
 				return err
 			}
 			now := subNowFunc()
 			var newCount, delayedCount, selected, found int
 			for _, sub := range subs {
-				if sub.State != chain.SubscribeStateNew {
-					continue
-				}
 				// 新建订阅 1 分钟编辑冷静期：留出修改规则/站点/起播集时间，避免误下
 				if chain.ShouldDelayNewSubscribe(sub, now, newSubCooldown) {
 					delayedCount++
@@ -1244,18 +1236,23 @@ func registerBuiltinSchedulerJobs(
 			}
 			// 1. 先同步 Emby/Jellyfin 媒体服务器最新全库条目与季集至 mediaserveritem，确保库快照持续鲜活
 			msSynced := syncAllMediaServersToDB(ctx, msMgr, database, nil)
-			// 2. 将全部活跃订阅与媒体库对齐（扣减库里已有集数，自动归档已完整入库的非洗版订阅）
+			// 2. 将全部活跃订阅与媒体库对齐（刚同步完本地快照时直接查表，避免逐订阅重敲 Emby 实时 HTTP）
 			libUpdated, libArchived := 0, 0
 			if subChain != nil {
-				libUpdated, libArchived = subChain.SyncActiveSubscribesWithLibrary(ctx)
+				syncCtx := ctx
+				if msSynced > 0 {
+					syncCtx = withLocalLibrarySnapshotOnly(ctx)
+				}
+				libUpdated, libArchived = subChain.SyncActiveSubscribesWithLibrary(syncCtx)
 			}
-			subs, err := subRepo.ListActiveSubscribes(ctx)
+			subs, err := subRepo.ListActiveSubscribesLite(ctx)
 			if err != nil {
 				return err
 			}
 			synced := 0
 			for i, sub := range subs {
-				if sub.TMDBID > 0 {
+				// 电影订阅无分集播出日历，跳过避免向 TMDB 发起无效剧集日历 HTTP 请求
+				if sub.TMDBID > 0 && sub.Type != domain.MediaTypeMovie {
 					epGroup := ""
 					if sub.EpisodeGroup != nil {
 						epGroup = *sub.EpisodeGroup

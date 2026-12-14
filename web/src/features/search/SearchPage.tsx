@@ -396,8 +396,20 @@ export default function SearchPage() {
               }
             } else if (evType === 'replace') {
               receivedReplace = true
-              const fullRaw = Array.isArray(payload) ? payload : payload.items || []
-              setResults(fullRaw.map(normalizeSearchContext))
+              if (Array.isArray(payload?.order)) {
+                setResults(prev => {
+                  const reordered: SearchResultContext[] = []
+                  for (const idx of payload.order as number[]) {
+                    if (Number.isInteger(idx) && idx >= 0 && idx < prev.length) {
+                      reordered.push(prev[idx])
+                    }
+                  }
+                  return reordered.length === payload.order.length ? reordered : prev
+                })
+              } else {
+                const fullRaw = Array.isArray(payload) ? payload : payload.items || []
+                setResults(fullRaw.map(normalizeSearchContext))
+              }
             } else if (evType === 'done') {
               const doneItems = Array.isArray(payload?.items) ? payload.items : []
               if (!receivedReplace && doneItems.length > 0) {

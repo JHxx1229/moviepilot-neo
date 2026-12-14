@@ -123,11 +123,13 @@ type TMDBClient struct {
 	calendarCache  *ttlLRUCache[*SeasonAirCalendar]
 	epGroupCache   *ttlLRUCache[[]EpisodeAirInfo]
 	altTitlesCache *ttlLRUCache[[]string]
+	searchCache    *ttlLRUCache[[]DiscoverItem]
 	detailSF       *singleflightGroup[*TMDBDetailResult]
 	calendarSF     *singleflightGroup[*SeasonAirCalendar]
 	epGroupSF      *singleflightGroup[[]EpisodeAirInfo]
 	altTitlesSF    *singleflightGroup[[]string]
 	findSF         *singleflightGroup[*DiscoverItem]
+	searchSF       *singleflightGroup[[]DiscoverItem]
 }
 
 // IsTMDBV3APIKey 判断凭证是否为 32 位十六进制 TMDB v3 API Key（非 v3 则按 v4 Bearer Token 处理）。
@@ -158,15 +160,17 @@ func NewTMDBClient(cfg TMDBConfig) *TMDBClient {
 		calendarCache:   newTTLLRUCache[*SeasonAirCalendar](tmdbCalendarCacheMax),
 		epGroupCache:    newTTLLRUCache[[]EpisodeAirInfo](1024),
 		altTitlesCache:  newTTLLRUCache[[]string](tmdbDetailCacheMax),
+		searchCache:     newTTLLRUCache[[]DiscoverItem](512),
 		detailSF:        newSingleflightGroup[*TMDBDetailResult](),
 		calendarSF:      newSingleflightGroup[*SeasonAirCalendar](),
 		epGroupSF:       newSingleflightGroup[[]EpisodeAirInfo](),
 		altTitlesSF:     newSingleflightGroup[[]string](),
 		findSF:          newSingleflightGroup[*DiscoverItem](),
+		searchSF:        newSingleflightGroup[[]DiscoverItem](),
 	}
 }
 
-// ClearCache 清空 TMDB 客户端详情、分集日历与别名缓存。
+// ClearCache 清空 TMDB 客户端详情、分集日历、搜索与别名缓存。
 func (c *TMDBClient) ClearCache() {
 	if c == nil {
 		return
@@ -175,6 +179,7 @@ func (c *TMDBClient) ClearCache() {
 	c.calendarCache.clear()
 	c.epGroupCache.clear()
 	c.altTitlesCache.clear()
+	c.searchCache.clear()
 }
 
 func (c *TMDBClient) languageSnapshot() string {
@@ -1485,6 +1490,8 @@ func (c *TMDBClient) Search(ctx context.Context, query string, mediaType domain.
 	return c.SearchWithLang(ctx, query, mediaType, year, page, c.language)
 }
 
+const tmdbSearchCacheTTL = 10 * time.Minute
+
 // SearchWithLang 按指定语言（如 zh-CN 或 en-US）检索 TMDB，便于英文 0day 片名准确命中非英语原语作品。
 func (c *TMDBClient) SearchWithLang(ctx context.Context, query string, mediaType domain.MediaType, year string, page int, lang string) ([]DiscoverItem, error) {
 	kw := strings.TrimSpace(query)
@@ -1495,7 +1502,7 @@ func (c *TMDBClient) SearchWithLang(ctx context.Context, query string, mediaType
 		page = 1
 	}
 	if strings.TrimSpace(lang) == "" {
-		lang = c.language
+		lang = c.languageSnapshot()
 	}
 	endpoint := "/search/multi"
 	params := map[string]string{
@@ -1503,33 +1510,55 @@ func (c *TMDBClient) SearchWithLang(ctx context.Context, query string, mediaType
 		"language": lang,
 		"page":     strconv.Itoa(page),
 	}
+	yearVal := ""
 	switch mediaType {
 	case domain.MediaTypeMovie:
 		endpoint = "/search/movie"
 		if y := extractYearStr(year); y != "" {
 			params["year"] = y
+			yearVal = y
 		}
 	case domain.MediaTypeTV:
 		endpoint = "/search/tv"
 		if y := extractYearStr(year); y != "" {
 			params["first_air_date_year"] = y
+			yearVal = y
 		}
 	}
-	var resp tmdbListResponse
-	if err := c.getJSON(ctx, endpoint, params, &resp); err != nil {
+	cacheKey := fmt.Sprintf("%s|%s|%s|%d|%s", endpoint, strings.ToLower(kw), yearVal, page, strings.ToLower(lang))
+	if cached, ok := c.searchCache.get(cacheKey); ok {
+		out := make([]DiscoverItem, len(cached))
+		copy(out, cached)
+		return out, nil
+	}
+
+	resItems, err := c.searchSF.Do(ctx, cacheKey, func(callCtx context.Context) ([]DiscoverItem, error) {
+		if cached, ok := c.searchCache.get(cacheKey); ok {
+			return cached, nil
+		}
+		var resp tmdbListResponse
+		if err := c.getJSON(callCtx, endpoint, params, &resp); err != nil {
+			return nil, err
+		}
+		out := make([]DiscoverItem, 0, len(resp.Results))
+		for _, it := range resp.Results {
+			if endpoint == "/search/multi" && it.MediaType != "movie" && it.MediaType != "tv" {
+				continue
+			}
+			d := c.listItemToDiscover(it, mediaType, "search")
+			if strings.HasPrefix(strings.ToLower(lang), "en") && d.EnTitle == "" && isLatinTitle(d.Title) {
+				d.EnTitle = d.Title
+			}
+			out = append(out, d)
+		}
+		c.searchCache.set(cacheKey, out, tmdbSearchCacheTTL)
+		return out, nil
+	})
+	if err != nil {
 		return nil, err
 	}
-	out := make([]DiscoverItem, 0, len(resp.Results))
-	for _, it := range resp.Results {
-		if endpoint == "/search/multi" && it.MediaType != "movie" && it.MediaType != "tv" {
-			continue
-		}
-		d := c.listItemToDiscover(it, mediaType, "search")
-		if strings.HasPrefix(strings.ToLower(lang), "en") && d.EnTitle == "" && isLatinTitle(d.Title) {
-			d.EnTitle = d.Title
-		}
-		out = append(out, d)
-	}
+	out := make([]DiscoverItem, len(resItems))
+	copy(out, resItems)
 	return out, nil
 }
 

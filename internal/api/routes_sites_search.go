@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/chain"
 	"github.com/4Nest/moviepilot-neo-go/internal/config"
@@ -584,12 +585,69 @@ func (s *Server) handleGetSiteByDomain(w http.ResponseWriter, r *http.Request) {
 
 // ==================== /api/v1/search/* ====================
 
-func (s *Server) handleSearchLast(w http.ResponseWriter, _ *http.Request) {
+const (
+	lastSearchTTL      = 15 * time.Minute
+	maxLastSearchItems = 1000
+)
+
+func (s *Server) setLastSearch(items []indexer.SearchResultItem) {
+	if len(items) > maxLastSearchItems {
+		items = items[:maxLastSearchItems]
+	}
+	cp := make([]indexer.SearchResultItem, len(items))
+	copy(cp, items)
+	s.lastSearchMu.Lock()
+	s.lastSearch = cp
+	s.lastSearchAt = time.Now()
+	s.lastSearchMu.Unlock()
+}
+
+func (s *Server) getLastSearch() []indexer.SearchResultItem {
+	now := time.Now()
 	s.lastSearchMu.RLock()
+	if len(s.lastSearch) == 0 {
+		s.lastSearchMu.RUnlock()
+		return []indexer.SearchResultItem{}
+	}
+	if !s.lastSearchAt.IsZero() && now.Sub(s.lastSearchAt) > lastSearchTTL {
+		s.lastSearchMu.RUnlock()
+		s.lastSearchMu.Lock()
+		if !s.lastSearchAt.IsZero() && now.Sub(s.lastSearchAt) > lastSearchTTL {
+			s.lastSearch = nil
+			s.lastSearchAt = time.Time{}
+		}
+		s.lastSearchMu.Unlock()
+		return []indexer.SearchResultItem{}
+	}
 	items := make([]indexer.SearchResultItem, len(s.lastSearch))
 	copy(items, s.lastSearch)
 	s.lastSearchMu.RUnlock()
-	writeJSON(w, http.StatusOK, items)
+	return items
+}
+
+func (s *Server) lastSearchCount() int {
+	now := time.Now()
+	s.lastSearchMu.RLock()
+	if len(s.lastSearch) == 0 || (!s.lastSearchAt.IsZero() && now.Sub(s.lastSearchAt) > lastSearchTTL) {
+		s.lastSearchMu.RUnlock()
+		return 0
+	}
+	n := len(s.lastSearch)
+	s.lastSearchMu.RUnlock()
+	return n
+}
+
+func (s *Server) clearLastSearch() int {
+	s.lastSearchMu.Lock()
+	n := len(s.lastSearch)
+	s.lastSearch = nil
+	s.lastSearchAt = time.Time{}
+	s.lastSearchMu.Unlock()
+	return n
+}
+
+func (s *Server) handleSearchLast(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, s.getLastSearch())
 }
 
 func parseSiteIDsParam(raw string) []int64 {
@@ -629,9 +687,10 @@ func (s *Server) resolveSearchMedia(ctx context.Context, mediaID string, mtype d
 		return nil
 	}
 	q := metadata.ScrapeQuery{
-		MediaType: mtype,
-		Title:     strings.TrimSpace(titleHint),
-		Year:      strings.TrimSpace(yearHint),
+		MediaType:   mtype,
+		Title:       strings.TrimSpace(titleHint),
+		Year:        strings.TrimSpace(yearHint),
+		Lightweight: true,
 	}
 	low := strings.ToLower(strings.TrimSpace(mediaID))
 	switch {
@@ -802,9 +861,7 @@ func (s *Server) executeSyncSearch(w http.ResponseWriter, r *http.Request, media
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error(), Data: []any{}})
 		return
 	}
-	s.lastSearchMu.Lock()
-	s.lastSearch = items
-	s.lastSearchMu.Unlock()
+	s.setLastSearch(items)
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Data: items})
 }
 
@@ -840,17 +897,21 @@ func (s *Server) executeSSESearch(w http.ResponseWriter, r *http.Request, mediaI
 		emit("done", map[string]any{"total": 0})
 		return
 	}
+	doneEmitted := false
 	items, err := s.deps.SearchChain.SearchStream(r.Context(), s.buildSearchParams(r, mediaID), func(ev indexer.SearchSSEEvent) {
+		if ev.Event == indexer.SSEEventDone {
+			doneEmitted = true
+		}
 		emit(string(ev.Event), ev)
 	})
 	if err != nil {
 		emit("error", map[string]any{"message": err.Error()})
 		return
 	}
-	s.lastSearchMu.Lock()
-	s.lastSearch = items
-	s.lastSearchMu.Unlock()
-	emit("done", map[string]any{"total": len(items)})
+	s.setLastSearch(items)
+	if !doneEmitted {
+		emit("done", map[string]any{"total": len(items)})
+	}
 }
 
 func (s *Server) handleTorrentParse(w http.ResponseWriter, r *http.Request) {

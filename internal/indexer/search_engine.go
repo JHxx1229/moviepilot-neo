@@ -47,6 +47,7 @@ type SearchSSEEvent struct {
 	Progress   int                  `json:"progress,omitempty"`
 	Text       string               `json:"text,omitempty"`
 	Items      []SearchResultItem   `json:"items,omitempty"`
+	Order      []int                `json:"order,omitempty"`
 	Total      int                  `json:"total,omitempty"`
 	Site       string               `json:"site,omitempty"`
 	TotalSites int                  `json:"total_sites,omitempty"`
@@ -511,24 +512,35 @@ func (e *SearchEngine) Search(ctx context.Context, req SearchRequest, emit func(
 	}
 
 	// 单站无关键词浏览时保留站点首页原始最新顺序；常规搜索按 L1-L3 EncodedPriority 降序、做种数降序、站点优先级升序重排
-	if !req.PreserveOrder {
-		sort.SliceStable(finalItems, func(i, j int) bool {
-			pi := priorityOfItem(finalItems[i])
-			pj := priorityOfItem(finalItems[j])
+	// 仅下发排序索引数组 Order 给前端重排已 append 的条目，彻底消除 SSE 双倍全量序列化
+	order := make([]int, len(finalItems))
+	for i := range order {
+		order[i] = i
+	}
+	if !req.PreserveOrder && len(finalItems) > 1 {
+		sort.SliceStable(order, func(i, j int) bool {
+			a, b := finalItems[order[i]], finalItems[order[j]]
+			pi := priorityOfItem(a)
+			pj := priorityOfItem(b)
 			if pi != pj {
 				return pi > pj
 			}
-			if finalItems[i].Torrent.Seeders != finalItems[j].Torrent.Seeders {
-				return finalItems[i].Torrent.Seeders > finalItems[j].Torrent.Seeders
+			if a.Torrent.Seeders != b.Torrent.Seeders {
+				return a.Torrent.Seeders > b.Torrent.Seeders
 			}
-			return finalItems[i].Torrent.SiteOrder < finalItems[j].Torrent.SiteOrder
+			return a.Torrent.SiteOrder < b.Torrent.SiteOrder
 		})
+		sorted := make([]SearchResultItem, len(finalItems))
+		for i, origIdx := range order {
+			sorted[i] = finalItems[origIdx]
+		}
+		finalItems = sorted
 	}
 
 	safeEmit(SearchSSEEvent{
 		Event:    SSEEventReplace,
 		Progress: 99,
-		Items:    finalItems,
+		Order:    order,
 		Total:    len(finalItems),
 	})
 	safeEmit(SearchSSEEvent{
@@ -774,20 +786,59 @@ func classifySiteSearchError(err error, authFailed bool) string {
 	}
 }
 
+// slimSearchMedia 裁剪挂在每条搜索结果上的冗余 MediaInfo 大字段（如 Extra 演员/推荐、长简介、全季集列表等），
+// 保留前端卡片与添加下载弹窗所需的标识与基础元数据，避免 300-1000 条结果重复序列化 ~20MB。
+func slimSearchMedia(m *domain.MediaInfo) *domain.MediaInfo {
+	if m == nil {
+		return nil
+	}
+	return &domain.MediaInfo{
+		Source:           m.Source,
+		Type:             m.Type,
+		Title:            m.Title,
+		EnTitle:          m.EnTitle,
+		OriginalTitle:    m.OriginalTitle,
+		OriginalLanguage: m.OriginalLanguage,
+		Year:             m.Year,
+		TMDBID:           m.TMDBID,
+		IMDBID:           m.IMDBID,
+		TVDBID:           m.TVDBID,
+		DoubanID:         m.DoubanID,
+		BangumiID:        m.BangumiID,
+		PosterPath:       m.PosterPath,
+		VoteAverage:      m.VoteAverage,
+		Season:           m.Season,
+		EpisodeGroup:     m.EpisodeGroup,
+		Category:         m.Category,
+		ReleaseDate:      m.ReleaseDate,
+	}
+}
+
+// slimSearchParsed 移除仅供内部词法调试的 Tokens/SpanMaps 大数组（浅拷贝不修改识别器缓存对象）。
+func slimSearchParsed(p *domain.ParsedMedia) *domain.ParsedMedia {
+	if p == nil || (len(p.Tokens) == 0 && len(p.SpanMaps) == 0) {
+		return p
+	}
+	cp := *p
+	cp.Tokens = nil
+	cp.SpanMaps = nil
+	return &cp
+}
+
 func (e *SearchEngine) parseItem(ctx context.Context, tor domain.TorrentInfo, req SearchRequest) SearchResultItem {
 	item := SearchResultItem{
 		Torrent: tor,
-		Media:   req.ExpectedMedia,
+		Media:   slimSearchMedia(req.ExpectedMedia),
 	}
 	if req.Recognizer != nil {
 		if labelRec, ok := req.Recognizer.(interface {
 			ParseWithLabels(context.Context, string, string, []string) (*domain.ParsedMedia, error)
 		}); ok && len(tor.Labels) > 0 {
 			if parsed, err := labelRec.ParseWithLabels(ctx, tor.Title, tor.Description, tor.Labels); err == nil {
-				item.Parsed = parsed
+				item.Parsed = slimSearchParsed(parsed)
 			}
 		} else if parsed, err := req.Recognizer.Parse(ctx, tor.Title, tor.Description, nil, false); err == nil {
-			item.Parsed = parsed
+			item.Parsed = slimSearchParsed(parsed)
 		}
 	}
 	return item

@@ -21,6 +21,21 @@ type dbAndMediaServerLibraryChecker struct {
 	}
 }
 
+type localSnapshotOnlyCtxKey struct{}
+
+// withLocalLibrarySnapshotOnly 通知 LibraryChecker 优先使用刚刚全量同步完成的本地 mediaserveritem 快照，避免逐订阅重敲 Emby HTTP。
+func withLocalLibrarySnapshotOnly(ctx context.Context) context.Context {
+	return context.WithValue(ctx, localSnapshotOnlyCtxKey{}, true)
+}
+
+func isLocalLibrarySnapshotOnly(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(localSnapshotOnlyCtxKey{}).(bool)
+	return v
+}
+
 func (c *dbAndMediaServerLibraryChecker) CheckLibraryPresence(ctx context.Context, sub *chain.SubscribeRecord) (chain.LibraryPresence, error) {
 	out := chain.LibraryPresence{
 		SeasonEpisodes: make(map[int][]int),
@@ -29,9 +44,11 @@ func (c *dbAndMediaServerLibraryChecker) CheckLibraryPresence(ctx context.Contex
 		return out, nil
 	}
 
-	// 1. 优先实时查询已启用的媒体服务器（Emby/Jellyfin），精准反映最新入库与删片结果
+	// 1. 优先实时查询已启用的媒体服务器（Emby/Jellyfin），精准反映最新入库与删片结果；
+	//    若调用方刚刚全量同步完 mediaserveritem（如 JobSubscribeTMDB），则直接命中本地新鲜快照省去 N 次实时 HTTP。
 	liveQueried := false
-	if c.msMgr != nil {
+	localOnly := isLocalLibrarySnapshotOnly(ctx) && c.database != nil
+	if !localOnly && c.msMgr != nil {
 		live := c.msMgr.FindMediaPresence(ctx, sub.Type, sub.TMDBID, sub.IMDBID, sub.Name, sub.Year)
 		if live.QueriedAny {
 			liveQueried = true
@@ -47,7 +64,7 @@ func (c *dbAndMediaServerLibraryChecker) CheckLibraryPresence(ctx context.Contex
 		}
 	}
 
-	// 2. 若未配置实时媒体服务器或全部实时查询不可达，降级查询本地 mediaserveritem 快照（不误漏库里已有资源）
+	// 2. 若未配置实时媒体服务器、全部实时查询不可达或刚同步过全库，查询本地 mediaserveritem 快照（不误漏库里已有资源）
 	if !liveQueried && c.database != nil {
 		if dbPres, err := c.database.QueryMediaServerPresence(ctx, sub.Type, sub.TMDBID, sub.IMDBID, sub.Name, sub.Year); err == nil {
 			if dbPres.MovieExists {
@@ -58,10 +75,10 @@ func (c *dbAndMediaServerLibraryChecker) CheckLibraryPresence(ctx context.Contex
 	}
 
 	// 3. 叠加近期刚成功整理入库的缓冲窗口（防止刚上传/生成 STRM 尚未被 Emby 扫入库就被下轮 RSS/补搜重复下单）：
-	//    实时媒体服务器可达时仅看最近 2 小时（避免多年前删片的历史记录挡住重下）；离线时放宽至 48 小时。
+	//    实时媒体服务器可达或刚同步完快照时仅看最近 2 小时（避免多年前删片的历史记录挡住重下）；离线时放宽至 48 小时。
 	if c.database != nil && sub.TMDBID > 0 {
 		window := 48 * time.Hour
-		if liveQueried {
+		if liveQueried || localOnly {
 			window = 2 * time.Hour
 		}
 		if tfPres, err := c.database.QueryRecentTransferPresence(ctx, sub.Type, sub.TMDBID, time.Now().Add(-window)); err == nil {

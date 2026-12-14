@@ -20,6 +20,8 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 )
 
 //go:embed assets/sites.bundle.enc
@@ -224,14 +226,18 @@ type ResolvedSite struct {
 	Runtime RuntimeSiteConfig
 }
 
+const hotOverlayStatInterval = 2 * time.Second
+
 // BundleRegistry 管理内嵌站点包与 <CONFIG_DIR>/sites/neo.sites.json 校验热更新。
 type BundleRegistry struct {
-	mu           sync.RWMutex
-	base         *SitesBundle
-	configDir    string
-	hotMtime     int64
-	manifestTime int64
-	hot          *HotOverlayConfig
+	mu            sync.RWMutex
+	base          *SitesBundle
+	configDir     string
+	hotMtime      int64
+	manifestTime  int64
+	hot           *HotOverlayConfig
+	lastStatNano  atomic.Int64
+	resolvedCache map[string]SiteDefinition
 }
 
 // DecodeEmbeddedBundle 解包并验证内置加密/混淆站点资产（MPNS 格式 + SHA-256 完整性校验）。
@@ -311,8 +317,9 @@ func NewBundleRegistry(configDir string) (*BundleRegistry, error) {
 		return nil, err
 	}
 	reg := &BundleRegistry{
-		base:      base,
-		configDir: strings.TrimSpace(configDir),
+		base:          base,
+		configDir:     strings.TrimSpace(configDir),
+		resolvedCache: make(map[string]SiteDefinition, 64),
 	}
 	reg.ReloadHotOverlay()
 	return reg, nil
@@ -338,11 +345,28 @@ func NormalizeDomain(raw string) string {
 	return host
 }
 
+// maybeReloadHotOverlay 节流版热更检测（每 2 秒最多 stat 一次），避免高频搜索/RSS 路径反复执行 os.Stat。
+func (r *BundleRegistry) maybeReloadHotOverlay() {
+	if r.configDir == "" {
+		return
+	}
+	now := time.Now().UnixNano()
+	last := r.lastStatNano.Load()
+	if last > 0 && now-last < int64(hotOverlayStatInterval) {
+		return
+	}
+	if !r.lastStatNano.CompareAndSwap(last, now) {
+		return
+	}
+	r.ReloadHotOverlay()
+}
+
 // ReloadHotOverlay 检查并按 SHA-256 校验热加载 <CONFIG_DIR>/sites/neo.sites.json。
 func (r *BundleRegistry) ReloadHotOverlay() {
 	if r.configDir == "" {
 		return
 	}
+	r.lastStatNano.Store(time.Now().UnixNano())
 	sitesDir := filepath.Join(r.configDir, "sites")
 	jsonPath := filepath.Join(sitesDir, "neo.sites.json")
 	manifestPath := filepath.Join(sitesDir, "manifest.json")
@@ -359,9 +383,18 @@ func (r *BundleRegistry) ReloadHotOverlay() {
 
 	fi, err := os.Stat(jsonPath)
 	if err != nil || fi.IsDir() {
+		// 热更文件不存在且当前本就无热更覆盖时，直接读锁短路返回，避免每次搜索争用全局写锁
+		r.mu.RLock()
+		alreadyEmpty := r.hot == nil && r.hotMtime == 0
+		r.mu.RUnlock()
+		if alreadyEmpty {
+			return
+		}
 		r.mu.Lock()
 		r.hot = nil
 		r.hotMtime = 0
+		r.manifestTime = 0
+		r.resolvedCache = make(map[string]SiteDefinition, 64)
 		r.mu.Unlock()
 		return
 	}
@@ -407,6 +440,7 @@ func (r *BundleRegistry) ReloadHotOverlay() {
 	r.hot = &overlay
 	r.hotMtime = fi.ModTime().UnixNano()
 	r.manifestTime = mTime
+	r.resolvedCache = make(map[string]SiteDefinition, 64)
 	r.mu.Unlock()
 }
 
@@ -436,7 +470,7 @@ func (r *BundleRegistry) GetAuthSites() map[string]AuthSiteSpec {
 
 // GetIndexSites 返回全部可添加站点目录（含热更增补与覆盖）。
 func (r *BundleRegistry) GetIndexSites() map[string]SiteDefinition {
-	r.ReloadHotOverlay()
+	r.maybeReloadHotOverlay()
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
@@ -480,55 +514,92 @@ func (r *BundleRegistry) GetIndexSites() map[string]SiteDefinition {
 	return out
 }
 
-// ResolveSite 根据域名查找并展开站点定义（应用热更覆盖 + 通用模板继承 + 独立深拷贝，严禁污染共享模板）。
+// ResolveSite 根据域名查找并展开站点定义（应用热更覆盖 + 通用模板继承 + 缓存复用，严禁污染共享模板）。
 // 未通过站点认证（authLevel < 2）时仅允许访问 public == true 的公开站。
 func (r *BundleRegistry) ResolveSite(domain string, authLevel int, rt *RuntimeSiteConfig) (*ResolvedSite, bool) {
-	r.ReloadHotOverlay()
+	r.maybeReloadHotOverlay()
 	norm := NormalizeDomain(domain)
 	if norm == "" {
 		return nil, false
 	}
 
+	var resolvedDef SiteDefinition
+	foundInCatalog := false
+
 	r.mu.RLock()
-	var baseDef *SiteDefinition
-	if d, ok := r.base.Sites[norm]; ok && d != nil {
-		cp := cloneSiteDef(*d)
-		baseDef = &cp
-	}
-	if r.hot != nil {
-		if sup, ok := r.hot.Supplements[norm]; ok && sup != nil {
-			if baseDef == nil {
-				cp := cloneSiteDef(*sup)
-				cp.Domain = norm
-				baseDef = &cp
-			} else {
-				merged := applyOverride(*baseDef, *sup)
-				baseDef = &merged
+	if cached, ok := r.resolvedCache[norm]; ok {
+		resolvedDef = cached
+		foundInCatalog = true
+		r.mu.RUnlock()
+	} else {
+		var baseDef *SiteDefinition
+		if d, ok := r.base.Sites[norm]; ok && d != nil {
+			cp := cloneSiteDef(*d)
+			baseDef = &cp
+		}
+		if r.hot != nil {
+			if sup, ok := r.hot.Supplements[norm]; ok && sup != nil {
+				if baseDef == nil {
+					cp := cloneSiteDef(*sup)
+					cp.Domain = norm
+					baseDef = &cp
+				} else {
+					merged := applyOverride(*baseDef, *sup)
+					baseDef = &merged
+				}
+			}
+			if ov, ok := r.hot.Overrides[norm]; ok && ov != nil {
+				if baseDef == nil {
+					cp := cloneSiteDef(*ov)
+					cp.Domain = norm
+					baseDef = &cp
+				} else {
+					merged := applyOverride(*baseDef, *ov)
+					baseDef = &merged
+				}
 			}
 		}
-		if ov, ok := r.hot.Overrides[norm]; ok && ov != nil {
-			if baseDef == nil {
-				cp := cloneSiteDef(*ov)
-				cp.Domain = norm
-				baseDef = &cp
-			} else {
-				merged := applyOverride(*baseDef, *ov)
-				baseDef = &merged
+		if baseDef != nil {
+			// 针对内置资产尚未覆盖搜索路径的特化站点注入声明式适配（热更覆盖优先级更高）
+			applySpecialSiteDefaults(norm, baseDef)
+			tplName := baseDef.Template
+			if tplName == "" {
+				if _, ok := r.base.Templates[baseDef.Schema]; ok {
+					tplName = baseDef.Schema
+				} else if _, ok := r.base.Templates[baseDef.Parser]; ok {
+					tplName = baseDef.Parser
+				}
 			}
+			if tplName != "" {
+				if tpl, ok := r.base.Templates[tplName]; ok {
+					applyTemplate(baseDef, tpl)
+				}
+			}
+			resolvedDef = *baseDef
+			foundInCatalog = true
+		}
+		r.mu.RUnlock()
+
+		if foundInCatalog {
+			r.mu.Lock()
+			if r.resolvedCache == nil {
+				r.resolvedCache = make(map[string]SiteDefinition, 64)
+			}
+			r.resolvedCache[norm] = resolvedDef
+			r.mu.Unlock()
 		}
 	}
 
 	// 若尚未收录但用户手动配置了站点：私有站严格要求 authLevel >= 2，公开站允许按标准模板兜底
-	if baseDef == nil {
+	if !foundInCatalog {
 		if rt == nil || (!rt.Public && authLevel < 2) {
-			r.mu.RUnlock()
 			return nil, false
 		}
 		urlStr := rt.URL
 		if urlStr == "" {
 			urlStr = "https://" + norm + "/"
 		}
-		baseDef = &SiteDefinition{
+		manualDef := SiteDefinition{
 			ID:       norm,
 			Name:     firstNonEmpty(rt.Name, norm),
 			Domain:   norm,
@@ -539,48 +610,35 @@ func (r *BundleRegistry) ResolveSite(domain string, authLevel int, rt *RuntimeSi
 			Language: "zh",
 			Template: "NexusPhp",
 		}
+		applySpecialSiteDefaults(norm, &manualDef)
+		r.mu.RLock()
+		if tpl, ok := r.base.Templates[manualDef.Template]; ok {
+			applyTemplate(&manualDef, tpl)
+		}
+		r.mu.RUnlock()
+		resolvedDef = manualDef
 	}
 
 	// 权限门禁：私有站点需通过认证 (authLevel >= 2)
-	if !baseDef.Public && authLevel < 2 {
-		r.mu.RUnlock()
+	if !resolvedDef.Public && authLevel < 2 {
 		return nil, false
 	}
-
-	// 针对内置资产尚未覆盖搜索路径的特化站点注入声明式适配（热更覆盖优先级更高）
-	applySpecialSiteDefaults(norm, baseDef)
-
-	// 展开通用模板字段（仅补全缺失字段）
-	tplName := baseDef.Template
-	if tplName == "" {
-		if _, ok := r.base.Templates[baseDef.Schema]; ok {
-			tplName = baseDef.Schema
-		} else if _, ok := r.base.Templates[baseDef.Parser]; ok {
-			tplName = baseDef.Parser
-		}
-	}
-	if tplName != "" {
-		if tpl, ok := r.base.Templates[tplName]; ok {
-			applyTemplate(baseDef, tpl)
-		}
-	}
-	r.mu.RUnlock()
 
 	var runtimeCfg RuntimeSiteConfig
 	if rt != nil {
 		runtimeCfg = *rt
 		if runtimeCfg.URL != "" {
-			baseDef.URL = ensureTrailingSlash(runtimeCfg.URL)
+			resolvedDef.URL = ensureTrailingSlash(runtimeCfg.URL)
 		}
 		if runtimeCfg.Name != "" {
-			baseDef.Name = runtimeCfg.Name
+			resolvedDef.Name = runtimeCfg.Name
 		}
 	} else {
 		runtimeCfg = RuntimeSiteConfig{
-			Name:     baseDef.Name,
-			Domain:   baseDef.Domain,
-			URL:      baseDef.URL,
-			Public:   baseDef.Public,
+			Name:     resolvedDef.Name,
+			Domain:   resolvedDef.Domain,
+			URL:      resolvedDef.URL,
+			Public:   resolvedDef.Public,
 			IsActive: true,
 			Timeout:  15,
 		}
@@ -589,14 +647,14 @@ func (r *BundleRegistry) ResolveSite(domain string, authLevel int, rt *RuntimeSi
 		runtimeCfg.Timeout = 15
 	}
 	return &ResolvedSite{
-		Def:     *baseDef,
+		Def:     resolvedDef,
 		Runtime: runtimeCfg,
 	}, true
 }
 
 // BundleInfo 返回内嵌包与热更包的版本及站点数量摘要。
 func (r *BundleRegistry) BundleInfo() map[string]any {
-	r.ReloadHotOverlay()
+	r.maybeReloadHotOverlay()
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	hotVer := ""

@@ -133,6 +133,7 @@ type Server struct {
 
 	lastSearchMu sync.RWMutex
 	lastSearch   []indexer.SearchResultItem
+	lastSearchAt time.Time
 
 	subCalMu        sync.RWMutex
 	subCalItems     []map[string]any

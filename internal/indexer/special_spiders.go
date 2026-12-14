@@ -201,8 +201,11 @@ func (r *SpiderRegistry) SearchSite(ctx context.Context, site *ResolvedSite, key
 			return a.Search(reqCtx, site, keyword, mtype, cat, page)
 		}
 	}
-	// 公开 RSS 搜索站点（Nyaa / DMHY / ACG.RIP / TorrentGalaxy）
+	// 公开 RSS 搜索站点（Nyaa / DMHY / ACG.RIP / TorrentGalaxy）不提供分页游标，page > 0 直接短路返回空
 	if site.Def.RSSSearchURL != "" {
+		if page > 0 {
+			return SpiderResult{PageSize: 100}, nil
+		}
 		return r.searchPublicRSS(reqCtx, site, keyword)
 	}
 	// 通用声明式 CSS + 模板 HTML 爬虫
@@ -250,7 +253,7 @@ func (r *SpiderRegistry) doPublicRSSFetch(ctx context.Context, site *ResolvedSit
 	if resp.StatusCode >= 400 {
 		return SpiderResult{}, resp.StatusCode, fmt.Errorf("公开 RSS 站点返回 HTTP %d", resp.StatusCode)
 	}
-	items, err := ParseRSSStream(resp.Body, site)
+	items, err := ParseRSSStream(io.LimitReader(resp.Body, maxRSSBodyBytes), site)
 	return SpiderResult{Torrents: items, PageSize: 100}, resp.StatusCode, err
 }
 
@@ -858,6 +861,10 @@ type mikanAdapter struct{ cli *http.Client }
 func (a *mikanAdapter) Name() string  { return "Mikan" }
 func (a *mikanAdapter) PageSize() int { return 100 }
 func (a *mikanAdapter) Search(ctx context.Context, site *ResolvedSite, keyword string, mtype domain.MediaType, cat string, page int) (SpiderResult, error) {
+	// Mikan RSS 不提供分页游标，翻页直接短路返回空，避免 5 页重复抓同一 RSS XML
+	if page > 0 {
+		return SpiderResult{PageSize: a.PageSize()}, nil
+	}
 	base := strings.TrimRight(firstNonEmpty(site.Runtime.URL, site.Def.URL, "https://mikanani.me"), "/")
 	target := base + "/RSS/Classic"
 	if strings.TrimSpace(keyword) != "" {
@@ -876,7 +883,7 @@ func (a *mikanAdapter) Search(ctx context.Context, site *ResolvedSite, keyword s
 	if resp.StatusCode >= 400 {
 		return SpiderResult{PageSize: a.PageSize()}, fmt.Errorf("Mikan 返回 HTTP %d", resp.StatusCode)
 	}
-	items, err := ParseRSSStream(resp.Body, site)
+	items, err := ParseRSSStream(io.LimitReader(resp.Body, maxRSSBodyBytes), site)
 	return SpiderResult{Torrents: items, PageSize: a.PageSize()}, err
 }
 
@@ -917,7 +924,7 @@ func (a *anibtAdapter) Search(ctx context.Context, site *ResolvedSite, keyword s
 	if resp.StatusCode >= 400 {
 		return SpiderResult{PageSize: a.PageSize()}, fmt.Errorf("AniBT 返回 HTTP %d", resp.StatusCode)
 	}
-	items, err := ParseRSSStream(resp.Body, site)
+	items, err := ParseRSSStream(io.LimitReader(resp.Body, maxRSSBodyBytes), site)
 	for i := range items {
 		items[i].DownloadVolumeFactor = 0
 		items[i].UploadVolumeFactor = 1
