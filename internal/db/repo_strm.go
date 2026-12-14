@@ -538,6 +538,7 @@ func (d *DB) CountStrmMediaInfoStats(ctx context.Context) (cached int64, pending
 	if err = d.QueryRow(ctx,
 		`SELECT COUNT(*) FROM strm_record r
 		 WHERE r.media_rel_path != ''
+		   AND (r.mediainfo_status = '' OR r.mediainfo_status = 'pending')
 		   AND NOT EXISTS (
 			 SELECT 1 FROM strm_mediainfo_cache c
 			 WHERE c.media_rel_path = r.media_rel_path

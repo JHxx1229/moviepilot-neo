@@ -121,6 +121,20 @@ func TestReviewFix_StrmMediaInfoStatusOverwriteReconcileAndHashSrcs(t *testing.T
 	if err != nil || ready != 1 || pending != 0 || failed != 0 {
 		t.Fatalf("startup migration should reconcile drifted mediainfo_status to ready=1, got ready=%d pending=%d failed=%d err=%v", ready, pending, failed, err)
 	}
+	if err := reopened.UpsertStrmRecord(ctx, &domain.StrmRecord{
+		StrmPath:     "/strm/Movies/B.strm",
+		MediaRelPath: "Movies/B.mkv",
+		StorageSlug:  "u115",
+		PickCode:     "pc-b1",
+		CloudPath:    "/media/Movies/B.mkv",
+		FileSize:     3000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	miCached, miPending, err := reopened.CountStrmMediaInfoStats(ctx)
+	if err != nil || miCached != 2 || miPending != 1 {
+		t.Fatalf("CountStrmMediaInfoStats expected cached=2 pending=1, got cached=%d pending=%d err=%v", miCached, miPending, err)
+	}
 
 	// 4. 验证 BatchGetTransferHashStates 采集 HandledSrcs（排除 context canceled）
 	_, err = reopened.Exec(ctx, `INSERT INTO transferhistory (src, dest, mode, status, errmsg, download_hash) VALUES ('/dl/Show/E01.mkv', '/out/E01.mkv', 'upload_115', 1, '', 'hash_multi')`)
