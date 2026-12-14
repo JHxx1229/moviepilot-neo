@@ -150,6 +150,17 @@ func (s *TreeSynchronizer) ColdStartBuild(ctx context.Context, rootCID, rootPath
 	}
 	queue := []queueItem{{cid: rootCID, path: normRoot}}
 	var changes []TreeChangeEvent
+	pendingNodes := make([]CloudTreeNode, 0, 512)
+	flushNodes := func() error {
+		if len(pendingNodes) == 0 {
+			return nil
+		}
+		if err := upsertCloudTreeNodesBatch(ctx, store, pendingNodes); err != nil {
+			return err
+		}
+		pendingNodes = pendingNodes[:0]
+		return nil
+	}
 
 	for len(queue) > 0 {
 		cur := queue[0]
@@ -159,8 +170,9 @@ func (s *TreeSynchronizer) ColdStartBuild(ctx context.Context, rootCID, rootPath
 		if err != nil {
 			return nil, err
 		}
+		now := time.Now()
 		for _, ch := range children {
-			node := CloudTreeNode{
+			pendingNodes = append(pendingNodes, CloudTreeNode{
 				StorageSlug:  slug,
 				RemoteFileID: ch.FileID,
 				ParentCID:    cur.cid,
@@ -169,10 +181,12 @@ func (s *TreeSynchronizer) ColdStartBuild(ctx context.Context, rootCID, rootPath
 				SHA1:         ch.SHA1,
 				FileSize:     ch.Size,
 				IsDir:        ch.IsDir,
-				UpdatedAt:    time.Now(),
-			}
-			if err := store.UpsertNode(ctx, node); err != nil {
-				return nil, err
+				UpdatedAt:    now,
+			})
+			if len(pendingNodes) >= 500 {
+				if err := flushNodes(); err != nil {
+					return nil, err
+				}
 			}
 			changes = append(changes, TreeChangeEvent{
 				Kind:         TreeChangeAdd,
@@ -190,6 +204,9 @@ func (s *TreeSynchronizer) ColdStartBuild(ctx context.Context, rootCID, rootPath
 				queue = append(queue, queueItem{cid: ch.FileID, path: ch.Path})
 			}
 		}
+	}
+	if err := flushNodes(); err != nil {
+		return nil, err
 	}
 
 	nowCursor := time.Now().Unix()
@@ -551,6 +568,18 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 
 	maxTS := cursor
 	var changes []TreeChangeEvent
+	// 批内内存态覆盖层（fid -> 最新节点，nil 表示批内已删除），既保证同批内“先建目录再传文件/先传再改名再删除”的因果可见性，
+	// 又将所有新增/变更节点合并为末尾单次批量事务落盘。
+	batchOverlay := make(map[string]*CloudTreeNode)
+	dirtyOrder := make([]string, 0)
+	dirtySeen := make(map[string]bool)
+	lookupNode := func(fid string) *CloudTreeNode {
+		if ov, ok := batchOverlay[fid]; ok {
+			return ov
+		}
+		n, _ := store.GetByFileID(ctx, slug, fid)
+		return n
+	}
 	healedSet := make(map[string]bool)
 
 	for _, item := range collected {
@@ -569,11 +598,12 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 
 		switch item.Type {
 		case lifeTypeDeleteFile:
-			oldNode, _ := store.GetByFileID(ctx, slug, fid)
+			oldNode := lookupNode(fid)
 			oldPath := ""
 			if oldNode != nil {
 				oldPath = oldNode.CloudPath
 			}
+			batchOverlay[fid] = nil
 			_ = store.DeleteNode(ctx, slug, fid)
 			changes = append(changes, TreeChangeEvent{
 				Kind:         TreeChangeDelete,
@@ -586,12 +616,20 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 				EventTime:    item.UpdateTime,
 			})
 		default:
-			parentPath, err := s.resolveParentPathWithHeal(ctx, pid, &healed, healedSet)
-			if err != nil {
-				continue
+			var parentPath string
+			var err error
+			if pid == "" || pid == "0" {
+				parentPath = "/"
+			} else if pNode := lookupNode(pid); pNode != nil && pNode.CloudPath != "" {
+				parentPath = pNode.CloudPath
+			} else {
+				parentPath, err = s.resolveParentPathWithHeal(ctx, pid, &healed, healedSet)
+				if err != nil {
+					continue
+				}
 			}
 			newPath := normalizeCloudPath(path.Join(parentPath, item.FileName), isDir)
-			oldNode, _ := store.GetByFileID(ctx, slug, fid)
+			oldNode := lookupNode(fid)
 			oldPath := ""
 			if oldNode != nil {
 				oldPath = oldNode.CloudPath
@@ -621,8 +659,11 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 				oldNode.FileSize == fileSize &&
 				oldNode.IsDir == isDir &&
 				kind == TreeChangeAdd
+			if unchanged {
+				continue
+			}
 
-			_ = store.UpsertNode(ctx, CloudTreeNode{
+			nextNode := CloudTreeNode{
 				StorageSlug:  slug,
 				RemoteFileID: fid,
 				ParentCID:    pid,
@@ -632,9 +673,11 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 				FileSize:     fileSize,
 				IsDir:        isDir,
 				UpdatedAt:    time.Now(),
-			})
-			if unchanged {
-				continue
+			}
+			batchOverlay[fid] = &nextNode
+			if !dirtySeen[fid] {
+				dirtySeen[fid] = true
+				dirtyOrder = append(dirtyOrder, fid)
 			}
 			changes = append(changes, TreeChangeEvent{
 				Kind:         kind,
@@ -649,6 +692,17 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 				IsDir:        isDir,
 				EventTime:    item.UpdateTime,
 			})
+		}
+	}
+	if len(dirtyOrder) > 0 {
+		finalNodes := make([]CloudTreeNode, 0, len(dirtyOrder))
+		for _, fid := range dirtyOrder {
+			if n := batchOverlay[fid]; n != nil {
+				finalNodes = append(finalNodes, *n)
+			}
+		}
+		if len(finalNodes) > 0 {
+			_ = upsertCloudTreeNodesBatch(ctx, store, finalNodes)
 		}
 	}
 
@@ -746,22 +800,32 @@ func (s *TreeSynchronizer) HealSingleCID(ctx context.Context, cid, dirPath strin
 	}
 	seenRemote := make(map[string]bool, len(remoteList))
 	var changes []TreeChangeEvent
+	dirtyNodes := make([]CloudTreeNode, 0, len(remoteList))
+	now := time.Now()
 
 	for _, item := range remoteList {
 		seenRemote[item.FileID] = true
 		old, existed := existingByID[item.FileID]
-		node := CloudTreeNode{
-			StorageSlug:  slug,
-			RemoteFileID: item.FileID,
-			ParentCID:    cid,
-			PickCode:     item.PickCode,
-			CloudPath:    item.Path,
-			SHA1:         item.SHA1,
-			FileSize:     item.Size,
-			IsDir:        item.IsDir,
-			UpdatedAt:    time.Now(),
+		unchanged := existed &&
+			old.ParentCID == cid &&
+			old.PickCode == item.PickCode &&
+			old.CloudPath == item.Path &&
+			old.SHA1 == item.SHA1 &&
+			old.FileSize == item.Size &&
+			old.IsDir == item.IsDir
+		if !unchanged {
+			dirtyNodes = append(dirtyNodes, CloudTreeNode{
+				StorageSlug:  slug,
+				RemoteFileID: item.FileID,
+				ParentCID:    cid,
+				PickCode:     item.PickCode,
+				CloudPath:    item.Path,
+				SHA1:         item.SHA1,
+				FileSize:     item.Size,
+				IsDir:        item.IsDir,
+				UpdatedAt:    now,
+			})
 		}
-		_ = store.UpsertNode(ctx, node)
 
 		if !existed {
 			changes = append(changes, TreeChangeEvent{
@@ -792,6 +856,9 @@ func (s *TreeSynchronizer) HealSingleCID(ctx context.Context, cid, dirPath strin
 			})
 		}
 	}
+	if len(dirtyNodes) > 0 {
+		_ = upsertCloudTreeNodesBatch(ctx, store, dirtyNodes)
+	}
 
 	for id, old := range existingByID {
 		if !seenRemote[id] {
@@ -809,6 +876,25 @@ func (s *TreeSynchronizer) HealSingleCID(ctx context.Context, cid, dirPath strin
 		}
 	}
 	return changes, nil
+}
+
+type cloudTreeBatchUpserter interface {
+	UpsertNodesBatch(ctx context.Context, nodes []CloudTreeNode) error
+}
+
+func upsertCloudTreeNodesBatch(ctx context.Context, store CloudTreeStore, nodes []CloudTreeNode) error {
+	if store == nil || len(nodes) == 0 {
+		return nil
+	}
+	if b, ok := store.(cloudTreeBatchUpserter); ok {
+		return b.UpsertNodesBatch(ctx, nodes)
+	}
+	for _, n := range nodes {
+		if err := store.UpsertNode(ctx, n); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // syncViaOpenAPIPoll 纯 OpenAPI 模式降级：仅对用户指定的监控目录执行低频 P2 巡检 diff。

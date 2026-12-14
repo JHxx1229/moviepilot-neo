@@ -741,18 +741,18 @@ func hasDownloadHashConflictForOtherTMDB(ctx context.Context, database *db.DB, i
 			SELECT dh.tmdbid AS tmdbid
 			FROM downloadhistory dh
 			WHERE dh.download_hash = ?
-			  AND COALESCE(dh.tmdbid, 0) > 0
+			  AND dh.tmdbid > 0
 			  AND dh.tmdbid != ?
 			  AND (
-				EXISTS (SELECT 1 FROM subscribe s WHERE COALESCE(s.tmdbid, 0) = dh.tmdbid)
-				OR EXISTS (SELECT 1 FROM subscribehistory sh WHERE COALESCE(sh.tmdbid, 0) = dh.tmdbid)
-				OR EXISTS (SELECT 1 FROM transferhistory th WHERE COALESCE(th.tmdbid, 0) = dh.tmdbid AND th.status = ?)
+				EXISTS (SELECT 1 FROM subscribe s WHERE s.tmdbid = dh.tmdbid)
+				OR EXISTS (SELECT 1 FROM subscribehistory sh WHERE sh.tmdbid = dh.tmdbid)
+				OR EXISTS (SELECT 1 FROM transferhistory th WHERE th.tmdbid = dh.tmdbid AND th.status = ?)
 			  )
 			UNION ALL
 			SELECT th.tmdbid AS tmdbid
 			FROM transferhistory th
 			WHERE th.download_hash = ?
-			  AND COALESCE(th.tmdbid, 0) > 0
+			  AND th.tmdbid > 0
 			  AND th.tmdbid != ?
 			  AND th.status = ?
 		) AS t LIMIT 1`,

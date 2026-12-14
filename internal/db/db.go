@@ -83,19 +83,44 @@ type DB struct {
 	schedWrites atomic.Int64
 }
 
+// touchesSQLTable 判断小写 SQL 写语句是否实际作用于指定表（精确边界匹配，避免 siteuserdata/subscribe/downloadhistory 等误伤 siteCache）。
+func touchesSQLTable(lowSQL, table string) bool {
+	for _, prefix := range []string{"into ", "update ", "from ", "table "} {
+		for _, tok := range []string{prefix + table, prefix + `"` + table + `"`} {
+			start := 0
+			for {
+				idx := strings.Index(lowSQL[start:], tok)
+				if idx < 0 {
+					break
+				}
+				end := start + idx + len(tok)
+				if end >= len(lowSQL) {
+					return true
+				}
+				ch := lowSQL[end]
+				if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '(' || ch == ';' || ch == ',' {
+					return true
+				}
+				start = end
+			}
+		}
+	}
+	return false
+}
+
 // invalidateSmallTableCaches 根据写 SQL 涉及的目标表自动失效对应小表内存快照，保证裸 SQL 与仓储接口 100% 写穿一致性。
 func (d *DB) invalidateSmallTableCaches(query string) {
 	if d == nil || query == "" {
 		return
 	}
 	low := strings.ToLower(query)
-	if strings.Contains(low, "site") {
+	if touchesSQLTable(low, "site") {
 		d.siteCache.Store(nil)
 	}
-	if strings.Contains(low, "systemconfig") {
+	if touchesSQLTable(low, "systemconfig") {
 		d.configCache.Store(nil)
 	}
-	if strings.Contains(low, `"user"`) || strings.Contains(low, "from user") || strings.Contains(low, "into user") || strings.Contains(low, "update user") {
+	if touchesSQLTable(low, "user") {
 		d.userCache.Store(nil)
 	}
 }
@@ -230,11 +255,13 @@ func Open(ctx context.Context, cfg Config) (*DB, error) {
 
 func buildSQLiteDSN(path string, readOnly bool, walEnable bool) string {
 	if path == ":memory:" {
-		return "file::memory:?cache=shared&_pragma=foreign_keys(1)&_pragma=busy_timeout(30000)"
+		return "file::memory:?cache=shared&_pragma=foreign_keys(1)&_pragma=busy_timeout(30000)&_pragma=cache_size(-16000)&_pragma=temp_store(MEMORY)"
 	}
 	pragmas := []string{
 		"_pragma=busy_timeout(30000)",
 		"_pragma=synchronous(NORMAL)",
+		"_pragma=cache_size(-16000)",
+		"_pragma=temp_store(MEMORY)",
 	}
 	if walEnable {
 		pragmas = append([]string{"_pragma=journal_mode(WAL)"}, pragmas...)

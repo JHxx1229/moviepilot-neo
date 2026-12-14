@@ -1362,13 +1362,9 @@ func (d *DB) SummarizeStrmPartitions(ctx context.Context, partitions []string) (
 			matchIdx = otherIdx
 		}
 		stats[matchIdx].Total++
-		isDead := failCnt > 0
-		if !isDead && strings.TrimSpace(strmPath) != "" {
-			if _, statErr := os.Stat(strmPath); statErr != nil && os.IsNotExist(statErr) {
-				isDead = true
-			}
-		}
-		if isDead {
+		// 仅基于数据库播放失败计数汇总失效数，杜绝在 SQLite 游标内对 3.5 万行逐条执行同步磁盘 os.Stat；
+		// 物理文件缺失巡检交由独立后台 StrmAudit 任务异步执行。
+		if failCnt > 0 {
 			stats[matchIdx].Dead++
 		}
 		if !(uploaded.Valid && uploaded.Bool) && !transferID.Valid {
@@ -1390,6 +1386,53 @@ func (d *DB) UpsertCloudFileCache(ctx context.Context, rec CloudFileCacheRecord)
 		rec.StorageSlug, rec.RemoteFileID, rec.ParentCID, rec.PickCode, rec.CloudPath, rec.SHA1, rec.FileSize, rec.IsDir, now,
 	)
 	return err
+}
+
+// UpsertCloudFileCacheBatch 分批（每批最多 500 行单事务）批量写入 115 本地目录树节点，消除全量扫盘数万次单行 SQLite 写事务放大。
+func (d *DB) UpsertCloudFileCacheBatch(ctx context.Context, recs []CloudFileCacheRecord) error {
+	if len(recs) == 0 {
+		return nil
+	}
+	const chunkSize = 500
+	const q = `INSERT INTO cloud_file_cache (storage_slug, remote_file_id, parent_cid, pick_code, cloud_path, sha1, file_size, is_dir, updated_at)
+		VALUES (?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(storage_slug, remote_file_id) DO UPDATE SET
+		parent_cid=excluded.parent_cid, pick_code=excluded.pick_code, cloud_path=excluded.cloud_path,
+		sha1=excluded.sha1, file_size=excluded.file_size, is_dir=excluded.is_dir, updated_at=excluded.updated_at`
+	now := time.Now().UTC()
+	for start := 0; start < len(recs); start += chunkSize {
+		end := start + chunkSize
+		if end > len(recs) {
+			end = len(recs)
+		}
+		batch := recs[start:end]
+		if err := d.WithTx(ctx, func(tx *Tx) error {
+			stmt, err := tx.raw.PrepareContext(ctx, d.Rebind(q))
+			if err != nil {
+				return err
+			}
+			defer stmt.Close()
+			for _, rec := range batch {
+				if rec.StorageSlug == "" || rec.RemoteFileID == "" {
+					continue
+				}
+				ts := rec.UpdatedAt
+				if ts.IsZero() {
+					ts = now
+				}
+				if _, err := stmt.ExecContext(ctx,
+					rec.StorageSlug, rec.RemoteFileID, rec.ParentCID, rec.PickCode,
+					rec.CloudPath, rec.SHA1, rec.FileSize, rec.IsDir, ts,
+				); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (d *DB) DeleteCloudFileCache(ctx context.Context, storageSlug, remoteFileID string) error {

@@ -572,6 +572,7 @@ func (d *DB) Migrate(ctx context.Context) error {
 		)`, idPK, bigIntType, boolFalse),
 		`CREATE INDEX IF NOT EXISTS idx_cloud_file_cache_path ON cloud_file_cache (storage_slug, cloud_path)`,
 		`CREATE INDEX IF NOT EXISTS idx_cloud_file_cache_parent ON cloud_file_cache (parent_cid)`,
+		`CREATE INDEX IF NOT EXISTS idx_cloud_file_cache_slug_parent_dir_path ON cloud_file_cache (storage_slug, parent_cid, is_dir, cloud_path)`,
 
 		// 扩展表 4: offline_task_track
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS offline_task_track (
@@ -620,6 +621,10 @@ func (d *DB) Migrate(ctx context.Context) error {
 			legacyTableDDLs = append(legacyTableDDLs, ddl)
 		}
 	}
+	legacyIndexDDLs = append(legacyIndexDDLs,
+		`CREATE INDEX IF NOT EXISTS ix_subscribehistory_tmdbid ON subscribehistory (tmdbid)`,
+		`CREATE INDEX IF NOT EXISTS idx_strm_record_updated_id ON strm_record (updated_at DESC, id DESC)`,
+	)
 
 	if err := d.WithTx(ctx, func(tx *Tx) error {
 		for _, ddl := range legacyTableDDLs {
@@ -670,5 +675,6 @@ func (d *DB) Migrate(ctx context.Context) error {
 		`)
 	}
 	_, _ = d.Exec(ctx, `CREATE INDEX IF NOT EXISTS ix_strm_record_pending_mi ON strm_record (updated_at DESC) WHERE mediainfo_status = 'pending' AND media_rel_path != ''`)
+	_, _ = d.Exec(ctx, `CREATE INDEX IF NOT EXISTS ix_strm_record_mediainfo_status ON strm_record (mediainfo_status)`)
 	return nil
 }

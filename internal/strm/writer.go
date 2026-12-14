@@ -82,14 +82,17 @@ type WriteInput struct {
 	TransferID       *int64
 	CloudUploaded    bool
 	ForceOverwrite   bool // true 时即使内容一致也重新写入
+	SkipFsync        bool // true 时跳过逐文件 f.Sync()（仍保持临时文件+rename 原子替换），供全量扫描避免数万次 fsync 风暴
+	SkipDBWrite      bool // true 时不在 WriteAtomic 内逐行写 strm_record，由调用方收集 WriteResult.Record 批量单事务落盘
 	MediaType        domain.MediaType
 }
 
 // WriteResult 返回本次原子写入结果。
 type WriteResult struct {
-	StrmPath  string `json:"strm_path"`
-	Content   string `json:"content"`
-	Unchanged bool   `json:"unchanged"` // 内容未变，已保留原 mtime
+	StrmPath  string             `json:"strm_path"`
+	Content   string             `json:"content"`
+	Unchanged bool               `json:"unchanged"` // 内容未变，已保留原 mtime
+	Record    *domain.StrmRecord `json:"-"`
 }
 
 // Writer 负责基于单一真相源 domain.PathProjector 原子生成、更新与安全清理 .strm 文件。
@@ -415,7 +418,7 @@ func (w *Writer) WriteAtomic(ctx context.Context, in WriteInput) (*WriteResult, 
 	}
 
 	if !unchanged {
-		if err := atomicWriteFile(strmPath, []byte(content), 0o644); err != nil {
+		if err := atomicWriteFileOpts(strmPath, []byte(content), 0o644, time.Time{}, !in.SkipFsync); err != nil {
 			if cfg.Logger != nil {
 				cfg.Logger.WarnContext(ctx, "原子写入 STRM 文件失败",
 					"strm_path", strmPath, "cloud_path", cloudPath, "error", err.Error())
@@ -449,7 +452,7 @@ func (w *Writer) WriteAtomic(ctx context.Context, in WriteInput) (*WriteResult, 
 		CloudUploaded:    in.CloudUploaded,
 		UpdatedAt:        time.Now(),
 	}
-	if cfg.Store != nil {
+	if cfg.Store != nil && !in.SkipDBWrite {
 		if err := cfg.Store.UpsertStrmRecord(ctx, rec); err != nil {
 			if cfg.Logger != nil {
 				cfg.Logger.WarnContext(ctx, "保存 STRM 索引记录失败",
@@ -479,6 +482,7 @@ func (w *Writer) WriteAtomic(ctx context.Context, in WriteInput) (*WriteResult, 
 		StrmPath:  strmPath,
 		Content:   content,
 		Unchanged: unchanged,
+		Record:    rec,
 	}, nil
 }
 
@@ -603,11 +607,16 @@ func cleanupEmptyParentDirs(dir, stopRoot string) {
 
 // atomicWriteFile 在目标同目录创建临时文件 → 写入 → fsync → close → rename 原子替换。
 func atomicWriteFile(dst string, data []byte, perm os.FileMode) error {
-	return atomicWriteFileKeepMtime(dst, data, perm, time.Time{})
+	return atomicWriteFileOpts(dst, data, perm, time.Time{}, true)
 }
 
 // atomicWriteFileKeepMtime 原子覆盖文件，并在 mtime 非零时严格恢复原始修改时间（避免触发 Emby/Jellyfin 重扫）。
 func atomicWriteFileKeepMtime(dst string, data []byte, perm os.FileMode, mtime time.Time) error {
+	return atomicWriteFileOpts(dst, data, perm, mtime, true)
+}
+
+// atomicWriteFileOpts 原子替换文件；doSync=false 时跳过逐文件 f.Sync() 供全量 STRM 扫描避免 3 万次磁盘 fsync 风暴。
+func atomicWriteFileOpts(dst string, data []byte, perm os.FileMode, mtime time.Time, doSync bool) error {
 	dir := filepath.Dir(dst)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
@@ -631,9 +640,11 @@ func atomicWriteFileKeepMtime(dst string, data []byte, perm os.FileMode, mtime t
 		_ = f.Close()
 		return err
 	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return err
+	if doSync {
+		if err := f.Sync(); err != nil {
+			_ = f.Close()
+			return err
+		}
 	}
 	if err := f.Close(); err != nil {
 		return err

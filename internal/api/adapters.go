@@ -248,6 +248,27 @@ func (s *dbCloudTreeStore) UpsertNode(ctx context.Context, n cloud115.CloudTreeN
 	})
 }
 
+func (s *dbCloudTreeStore) UpsertNodesBatch(ctx context.Context, nodes []cloud115.CloudTreeNode) error {
+	if len(nodes) == 0 {
+		return nil
+	}
+	recs := make([]db.CloudFileCacheRecord, 0, len(nodes))
+	for _, n := range nodes {
+		recs = append(recs, db.CloudFileCacheRecord{
+			StorageSlug:  n.StorageSlug,
+			RemoteFileID: n.RemoteFileID,
+			ParentCID:    n.ParentCID,
+			PickCode:     n.PickCode,
+			CloudPath:    n.CloudPath,
+			SHA1:         n.SHA1,
+			FileSize:     n.FileSize,
+			IsDir:        n.IsDir,
+			UpdatedAt:    n.UpdatedAt,
+		})
+	}
+	return s.db.UpsertCloudFileCacheBatch(ctx, recs)
+}
+
 func (s *dbCloudTreeStore) DeleteNode(ctx context.Context, storageSlug, remoteFileID string) error {
 	return s.db.DeleteCloudFileCache(ctx, storageSlug, remoteFileID)
 }

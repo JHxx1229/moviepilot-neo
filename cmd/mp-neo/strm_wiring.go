@@ -220,7 +220,32 @@ func newStrmGenerator(writer *strm.Writer, database *db.DB, cloudClient *cloud11
 			UpdatedAt:    time.Now(),
 		})
 	}
-	return strm.NewGenerator(writer, database, lister, resolver, cacheRec, logger)
+	gen := strm.NewGenerator(writer, database, lister, resolver, cacheRec, logger)
+	gen.SetBatchCacheRecorder(func(ctx context.Context, storageSlug string, entries []strm.CloudEntry) {
+		if database == nil || len(entries) == 0 {
+			return
+		}
+		now := time.Now()
+		recs := make([]db.CloudFileCacheRecord, 0, len(entries))
+		for _, entry := range entries {
+			if entry.FileID == "" {
+				continue
+			}
+			recs = append(recs, db.CloudFileCacheRecord{
+				StorageSlug:  storageSlug,
+				RemoteFileID: entry.FileID,
+				ParentCID:    entry.ParentCID,
+				PickCode:     entry.PickCode,
+				CloudPath:    entry.Path,
+				SHA1:         entry.SHA1,
+				FileSize:     entry.Size,
+				IsDir:        entry.IsDir,
+				UpdatedAt:    now,
+			})
+		}
+		_ = database.UpsertCloudFileCacheBatch(ctx, recs)
+	})
+	return gen
 }
 
 // applyStrmRuntimeConfig 统一从数据库加载 U115StrmConfig + Directories(115) 映射并热应用到全链路组件。

@@ -107,14 +107,15 @@ func (d *DB) GetStrmByPath(ctx context.Context, strmPath string) (*domain.StrmRe
 }
 
 // ListStrmByPathPrefix 查询路径本身或该目录下所有 STRM 记录（支持 Emby 整剧/整季/电影目录同步删除）。
+// 使用严格前缀范围条件 (>= p+"/" AND < p+"0") 命中 strm_path 唯一索引，避免 SQLite 大小写不敏感 LIKE 全表扫描。
 func (d *DB) ListStrmByPathPrefix(ctx context.Context, pathPrefix string) ([]domain.StrmRecord, error) {
 	p := strings.TrimRight(strings.TrimSpace(pathPrefix), "/")
 	if p == "" {
 		return nil, nil
 	}
 	rows, err := d.Query(ctx,
-		`SELECT `+strmRecordCols+` FROM strm_record WHERE strm_path = ? OR strm_path LIKE ? ORDER BY id ASC LIMIT 500`,
-		p, p+"/%",
+		`SELECT `+strmRecordCols+` FROM strm_record WHERE strm_path = ? OR (strm_path >= ? AND strm_path < ?) ORDER BY id ASC LIMIT 500`,
+		p, p+"/", p+"0",
 	)
 	if err != nil {
 		return nil, err
@@ -160,6 +161,32 @@ func (d *DB) GetStrmByTransferID(ctx context.Context, transferID int64) (*domain
 	return r, err
 }
 
+const upsertStrmRecordSQL = `
+	INSERT INTO strm_record (
+		strm_path, media_rel_path, storage_slug, remote_file_id, pick_code,
+		share_code, share_receive_code, cloud_path, file_size, sha1,
+		source, transfer_id, cloud_uploaded, mediainfo_status, updated_at
+	) VALUES (
+		?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+		COALESCE((SELECT c.probe_status FROM strm_mediainfo_cache c WHERE c.media_rel_path = ? AND ? != '' ORDER BY c.id DESC LIMIT 1), 'pending'),
+		?
+	)
+	ON CONFLICT(strm_path) DO UPDATE SET
+		media_rel_path = excluded.media_rel_path,
+		storage_slug = excluded.storage_slug,
+		remote_file_id = excluded.remote_file_id,
+		pick_code = excluded.pick_code,
+		share_code = excluded.share_code,
+		share_receive_code = excluded.share_receive_code,
+		cloud_path = excluded.cloud_path,
+		file_size = excluded.file_size,
+		sha1 = excluded.sha1,
+		source = excluded.source,
+		transfer_id = COALESCE(excluded.transfer_id, strm_record.transfer_id),
+		cloud_uploaded = excluded.cloud_uploaded,
+		updated_at = excluded.updated_at
+`
+
 // UpsertStrmRecord 写入或更新 strm_record（强断言 cloud_path 严禁写入 HTTP/HTTPS URL）。
 func (d *DB) UpsertStrmRecord(ctx context.Context, rec *domain.StrmRecord) error {
 	if rec == nil {
@@ -182,33 +209,65 @@ func (d *DB) UpsertStrmRecord(ctx context.Context, rec *domain.StrmRecord) error
 		tid = sql.NullInt64{Int64: *rec.TransferID, Valid: true}
 	}
 
-	const q = `
-		INSERT INTO strm_record (
-			strm_path, media_rel_path, storage_slug, remote_file_id, pick_code,
-			share_code, share_receive_code, cloud_path, file_size, sha1,
-			source, transfer_id, cloud_uploaded, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(strm_path) DO UPDATE SET
-			media_rel_path = excluded.media_rel_path,
-			storage_slug = excluded.storage_slug,
-			remote_file_id = excluded.remote_file_id,
-			pick_code = excluded.pick_code,
-			share_code = excluded.share_code,
-			share_receive_code = excluded.share_receive_code,
-			cloud_path = excluded.cloud_path,
-			file_size = excluded.file_size,
-			sha1 = excluded.sha1,
-			source = excluded.source,
-			transfer_id = COALESCE(excluded.transfer_id, strm_record.transfer_id),
-			cloud_uploaded = excluded.cloud_uploaded,
-			updated_at = excluded.updated_at
-	`
-	_, err := d.Exec(ctx, q,
+	_, err := d.Exec(ctx, upsertStrmRecordSQL,
 		rec.StrmPath, rec.MediaRelPath, rec.StorageSlug, rec.RemoteFileID, rec.PickCode,
 		rec.ShareCode, rec.ShareReceiveCode, rec.CloudPath, rec.FileSize, rec.SHA1,
-		rec.Source, tid, rec.CloudUploaded, now,
+		rec.Source, tid, rec.CloudUploaded, rec.MediaRelPath, rec.MediaRelPath, now,
 	)
 	return err
+}
+
+// UpsertStrmRecordsBatch 分批（每批最多 500 行单事务）批量写入 strm_record，用于全量 STRM 扫描避免数万次单行事务。
+func (d *DB) UpsertStrmRecordsBatch(ctx context.Context, recs []*domain.StrmRecord) error {
+	if len(recs) == 0 {
+		return nil
+	}
+	const chunkSize = 500
+	now := time.Now().UTC()
+	for start := 0; start < len(recs); start += chunkSize {
+		end := start + chunkSize
+		if end > len(recs) {
+			end = len(recs)
+		}
+		batch := recs[start:end]
+		if err := d.WithTx(ctx, func(tx *Tx) error {
+			stmt, err := tx.raw.PrepareContext(ctx, d.Rebind(upsertStrmRecordSQL))
+			if err != nil {
+				return err
+			}
+			defer stmt.Close()
+			for _, rec := range batch {
+				if rec == nil {
+					continue
+				}
+				if err := domain.AssertNotHTTPURL(rec.CloudPath); err != nil {
+					return err
+				}
+				if rec.StorageSlug == "" {
+					rec.StorageSlug = "u115"
+				}
+				if rec.Source == "" {
+					rec.Source = "organize"
+				}
+				rec.UpdatedAt = now
+				var tid sql.NullInt64
+				if rec.TransferID != nil {
+					tid = sql.NullInt64{Int64: *rec.TransferID, Valid: true}
+				}
+				if _, err := stmt.ExecContext(ctx,
+					rec.StrmPath, rec.MediaRelPath, rec.StorageSlug, rec.RemoteFileID, rec.PickCode,
+					rec.ShareCode, rec.ShareReceiveCode, rec.CloudPath, rec.FileSize, rec.SHA1,
+					rec.Source, tid, rec.CloudUploaded, rec.MediaRelPath, rec.MediaRelPath, now,
+				); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // DeleteStrmByPath 删除指定 strm_path 记录。
@@ -244,7 +303,7 @@ func (d *DB) RecordStrmPlayOutcomesBatch(ctx context.Context, deltas []domain.St
 			if item.StrmPath == "" || (item.OKDelta == 0 && item.FailDelta == 0) {
 				continue
 			}
-			ts := item.LastPlayAt.UTC()
+			ts := item.LastPlayAt
 			if ts.IsZero() {
 				ts = now
 			}
@@ -368,6 +427,72 @@ func (d *DB) UpsertStrmMediaInfo(ctx context.Context, info *domain.StrmMediaInfo
 	return err
 }
 
+// EnsurePendingStrmMediaInfoBatch 在单事务内批量标记未就绪条目为 pending（绝不覆盖已 ready 缓存），消除全量 STRM 扫描的 N+1 查写风暴。
+func (d *DB) EnsurePendingStrmMediaInfoBatch(ctx context.Context, items []*domain.StrmMediaInfo) error {
+	if len(items) == 0 {
+		return nil
+	}
+	const chunkSize = 500
+	const q = `
+		INSERT INTO strm_mediainfo_cache (
+			storage_slug, media_key, media_rel_path, pick_code, file_size,
+			container, runtime_ticks, video_range, dv_profile, media_streams_zst,
+			probed_source, probe_status, last_error, updated_at
+		) VALUES (?, ?, ?, ?, ?, '', 0, '', '', NULL, ?, 'pending', '', ?)
+		ON CONFLICT(storage_slug, media_key) DO UPDATE SET
+			media_rel_path = excluded.media_rel_path,
+			pick_code = excluded.pick_code,
+			file_size = excluded.file_size,
+			probed_source = excluded.probed_source,
+			probe_status = 'pending',
+			updated_at = excluded.updated_at
+		WHERE strm_mediainfo_cache.probe_status != 'ready'
+	`
+	const qSyncStatus = `UPDATE strm_record SET mediainfo_status = 'pending' WHERE media_rel_path = ? AND mediainfo_status != 'ready' AND mediainfo_status != 'pending'`
+	now := time.Now().UTC()
+	for start := 0; start < len(items); start += chunkSize {
+		end := start + chunkSize
+		if end > len(items) {
+			end = len(items)
+		}
+		batch := items[start:end]
+		if err := d.WithTx(ctx, func(tx *Tx) error {
+			stmt, err := tx.raw.PrepareContext(ctx, d.Rebind(q))
+			if err != nil {
+				return err
+			}
+			defer stmt.Close()
+			syncStmt, err := tx.raw.PrepareContext(ctx, d.Rebind(qSyncStatus))
+			if err != nil {
+				return err
+			}
+			defer syncStmt.Close()
+			for _, info := range batch {
+				if info == nil || info.StorageSlug == "" || info.MediaKey == "" {
+					continue
+				}
+				src := info.ProbedSource
+				if src == "" {
+					src = "cloud_head"
+				}
+				if _, err := stmt.ExecContext(ctx,
+					info.StorageSlug, info.MediaKey, info.MediaRelPath, info.PickCode, info.FileSize,
+					src, now,
+				); err != nil {
+					return err
+				}
+				if strings.TrimSpace(info.MediaRelPath) != "" {
+					_, _ = syncStmt.ExecContext(ctx, info.MediaRelPath)
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // CountStrmMediaInfoStats 统计 strm_mediainfo_cache 已就绪缓存数与待探测数（含尚未建缓存的 strm_record）。
 func (d *DB) CountStrmMediaInfoStats(ctx context.Context) (cached int64, pending int64, err error) {
 	if err = d.QueryRow(ctx,
@@ -404,32 +529,19 @@ func (d *DB) CountStrmRecords(ctx context.Context) (int64, error) {
 	return total, nil
 }
 
-// CountStrmRecordMediaInfoStats 按当前 strm_record 表同口径统计 MediaInfo 已就绪/待探测/失败条数。
+// CountStrmRecordMediaInfoStats 直接基于冗余维护的 strm_record.mediainfo_status 索引列聚合统计，消除全表 LEFT JOIN 子查询。
 func (d *DB) CountStrmRecordMediaInfoStats(ctx context.Context) (ready int64, pending int64, failed int64, err error) {
 	const q = `
 		SELECT
-			SUM(CASE WHEN c.prio = 3 THEN 1 ELSE 0 END),
-			SUM(CASE WHEN c.prio IS NULL OR c.prio = 0 OR c.prio = 2 THEN 1 ELSE 0 END),
-			SUM(CASE WHEN c.prio = 1 THEN 1 ELSE 0 END)
-		FROM strm_record r
-		LEFT JOIN (
-			SELECT media_rel_path,
-				MAX(CASE
-					WHEN probe_status = 'ready' THEN 3
-					WHEN probe_status = 'pending' THEN 2
-					WHEN probe_status != '' THEN 1
-					ELSE 0
-				END) AS prio
-			FROM strm_mediainfo_cache
-			WHERE media_rel_path != ''
-			GROUP BY media_rel_path
-		) c ON c.media_rel_path = r.media_rel_path
+			COALESCE(SUM(CASE WHEN mediainfo_status = 'ready' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN mediainfo_status = '' OR mediainfo_status = 'pending' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN mediainfo_status != '' AND mediainfo_status != 'ready' AND mediainfo_status != 'pending' THEN 1 ELSE 0 END), 0)
+		FROM strm_record
 	`
-	var nr, np, nf sql.NullInt64
-	if err = d.QueryRow(ctx, q).Scan(&nr, &np, &nf); err != nil {
+	if err = d.QueryRow(ctx, q).Scan(&ready, &pending, &failed); err != nil {
 		return 0, 0, 0, err
 	}
-	return nr.Int64, np.Int64, nf.Int64, nil
+	return ready, pending, failed, nil
 }
 
 // GetStrmByID 按主键 ID 查询单条 STRM 索引记录。
