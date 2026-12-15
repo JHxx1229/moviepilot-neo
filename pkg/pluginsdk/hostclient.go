@@ -371,6 +371,21 @@ func (c *HostClient) AddSubscribeHistory(ctx context.Context, req AddSubscribeRe
 	return c.doJSON(ctx, http.MethodPost, "/host/v1/subscribes/history", req, nil)
 }
 
+// ListSubscribeHistory 按 id 倒序分页查询已完成归档的订阅历史摘要（需要 subscribe:read 权限）。
+func (c *HostClient) ListSubscribeHistory(ctx context.Context, limit int) ([]SubscribeHistoryItem, error) {
+	path := "/host/v1/subscribes/history"
+	if limit > 0 {
+		path += "?limit=" + strconv.Itoa(limit)
+	}
+	var out struct {
+		Items []SubscribeHistoryItem `json:"items"`
+	}
+	if err := c.doJSON(ctx, http.MethodGet, path, nil, &out); err != nil {
+		return nil, err
+	}
+	return out.Items, nil
+}
+
 // DeleteUserSubscribes 加锁清理指定用户的全部订阅（宿主同时负责广播 SubscribeDeleted）。
 func (c *HostClient) DeleteUserSubscribes(ctx context.Context, username string) (*DeleteUserSubscribesResponse, error) {
 	var out DeleteUserSubscribesResponse

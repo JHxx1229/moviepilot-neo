@@ -5,7 +5,7 @@
  * 并自动附加 ?v=<version>-<sha8> 防止浏览器 HTTP 缓存命中旧版 ESM/CSS/HTML。
  */
 
-const OFFICIAL_BUILTIN_PLUGINS = new Set(['SeedCleaner', 'EmbyUserManager', 'DoubanRankPlus'])
+const OFFICIAL_BUILTIN_PLUGINS = new Set(['SeedCleaner', 'EmbyUserManager', 'DoubanRankPlus', 'WeChatForward'])
 
 export type PluginAssetVersionInput =
   | string

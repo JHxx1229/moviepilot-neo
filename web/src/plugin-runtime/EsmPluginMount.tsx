@@ -51,7 +51,7 @@ export interface EsmPluginMountProps {
   moduleLoader?: (url: string) => Promise<EsmModuleExports>
 }
 
-const OFFICIAL_BUILTIN_PLUGINS = new Set(['SeedCleaner', 'EmbyUserManager', 'DoubanRankPlus'])
+const OFFICIAL_BUILTIN_PLUGINS = new Set(['SeedCleaner', 'EmbyUserManager', 'DoubanRankPlus', 'WeChatForward'])
 
 function RouterNavigateBridge({ children }: { children: (nav: (to: string) => void) => React.ReactNode }) {
   const navigate = useNavigate()

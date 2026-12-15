@@ -626,22 +626,60 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 		writeBridgeJSON(w, http.StatusOK, res)
 	}))
 
-	mux.HandleFunc("/host/v1/subscribes/history", withAuth(pluginsdk.PermSubscribeWrite, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
-		if m.caps.Subscribes == nil {
-			writeBridgeJSON(w, http.StatusServiceUnavailable, pluginsdk.APIResponse{Success: false, Message: "订阅网关未配置"})
-			return
+	mux.HandleFunc("/host/v1/subscribes/history", func(w http.ResponseWriter, r *http.Request) {
+		perm := pluginsdk.PermSubscribeWrite
+		if r.Method == http.MethodGet {
+			perm = pluginsdk.PermSubscribeRead
 		}
-		var req pluginsdk.AddSubscribeRequest
-		if err := json.NewDecoder(io.LimitReader(r.Body, 2<<20)).Decode(&req); err != nil {
-			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: err.Error()})
-			return
-		}
-		if err := m.caps.Subscribes.AddSubscribeHistory(r.Context(), req); err != nil {
-			writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: err.Error()})
-			return
-		}
-		writeBridgeJSON(w, http.StatusOK, pluginsdk.APIResponse{Success: true})
-	}))
+		withAuth(perm, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
+			switch r.Method {
+			case http.MethodGet:
+				reader, ok := m.caps.Subscribes.(SubscribeHistoryReader)
+				if !ok || reader == nil {
+					writeBridgeJSON(w, http.StatusOK, map[string]any{"items": []pluginsdk.SubscribeHistoryItem{}})
+					return
+				}
+				limit := 200
+				if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
+					v, perr := strconv.Atoi(rawLimit)
+					if perr != nil || v <= 0 {
+						writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "limit 必须为正整数"})
+						return
+					}
+					limit = v
+				}
+				if limit > 500 {
+					limit = 500
+				}
+				items, err := reader.ListSubscribeHistory(r.Context(), limit)
+				if err != nil {
+					writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+					return
+				}
+				if items == nil {
+					items = []pluginsdk.SubscribeHistoryItem{}
+				}
+				writeBridgeJSON(w, http.StatusOK, map[string]any{"items": items})
+			case http.MethodPost:
+				if m.caps.Subscribes == nil {
+					writeBridgeJSON(w, http.StatusServiceUnavailable, pluginsdk.APIResponse{Success: false, Message: "订阅网关未配置"})
+					return
+				}
+				var req pluginsdk.AddSubscribeRequest
+				if err := json.NewDecoder(io.LimitReader(r.Body, 2<<20)).Decode(&req); err != nil {
+					writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+					return
+				}
+				if err := m.caps.Subscribes.AddSubscribeHistory(r.Context(), req); err != nil {
+					writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+					return
+				}
+				writeBridgeJSON(w, http.StatusOK, pluginsdk.APIResponse{Success: true})
+			default:
+				writeBridgeJSON(w, http.StatusMethodNotAllowed, pluginsdk.APIResponse{Success: false, Message: "method not allowed"})
+			}
+		})(w, r)
+	})
 
 	mux.HandleFunc("/host/v1/subscribes/delete", withAuth(pluginsdk.PermSubscribeWrite, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
 		if m.caps.Subscribes == nil {
@@ -662,7 +700,7 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 	}))
 
 	// ==================== 8. 通知与事件发布 ====================
-	mux.HandleFunc("/host/v1/notify/send", withAuth(pluginsdk.PermNotifySend, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
+	mux.HandleFunc("/host/v1/notify/send", withAuth(pluginsdk.PermNotifySend, func(w http.ResponseWriter, r *http.Request, mp *managedPlugin) {
 		if m.caps.Notify == nil {
 			writeBridgeJSON(w, http.StatusOK, pluginsdk.NotifySendResponse{Success: false, Message: "通知网关未配置"})
 			return
@@ -672,7 +710,15 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: err.Error()})
 			return
 		}
-		res, err := m.caps.Notify.SendMessage(r.Context(), req)
+		sendCtx := r.Context()
+		// 若调用插件自身订阅了 notice.message，跳过 OnDispatch 防止 notice.message <-> notify/send 级联自激循环
+		if mp != nil {
+			mf := mp.getManifest()
+			if mf.SubscribesEvent(pluginsdk.EventNoticeMessage) {
+				sendCtx = withSkipNotifyDispatch(sendCtx)
+			}
+		}
+		res, err := m.caps.Notify.SendMessage(sendCtx, req)
 		if err != nil {
 			writeBridgeJSON(w, http.StatusOK, pluginsdk.NotifySendResponse{Success: false, Message: err.Error()})
 			return
@@ -721,10 +767,19 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: err.Error()})
 			return
 		}
-		if m.caps.Events != nil && strings.TrimSpace(ev.Type) != "" {
-			m.caps.Events.Publish(r.Context(), domain.EventType(ev.Type), ev.Payload)
+		evType := strings.TrimSpace(ev.Type)
+		if isHostReservedEvent(evType) {
+			m.logHost("WARN", "plugin:"+mp.getManifest().ID, "拦截插件伪造宿主保留事件", map[string]any{"event_type": evType})
+			writeBridgeJSON(w, http.StatusForbidden, pluginsdk.APIResponse{
+				Success: false,
+				Message: fmt.Sprintf("禁止通过 events/emit 发布宿主保留事件 %q", evType),
+			})
+			return
 		}
-		m.logHost("DEBUG", "plugin:"+mp.getManifest().ID, "插件发布事件", map[string]any{"event_type": ev.Type})
+		if m.caps.Events != nil && evType != "" {
+			m.caps.Events.Publish(r.Context(), domain.EventType(evType), ev.Payload)
+		}
+		m.logHost("DEBUG", "plugin:"+mp.getManifest().ID, "插件发布事件", map[string]any{"event_type": evType})
 		writeBridgeJSON(w, http.StatusOK, pluginsdk.APIResponse{Success: true})
 	}))
 

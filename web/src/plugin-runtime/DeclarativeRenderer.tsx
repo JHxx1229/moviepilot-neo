@@ -624,7 +624,13 @@ export function DeclarativeRenderer({
                         rows={3}
                         required={field.required}
                         aria-invalid={Boolean(fieldError) || undefined}
-                        value={Array.isArray(val) ? val.join('\n') : String(val ?? '')}
+                        value={
+                          Array.isArray(val)
+                            ? val.some(item => item !== null && typeof item === 'object')
+                              ? JSON.stringify(val, null, 2)
+                              : val.join('\n')
+                            : String(val ?? '')
+                        }
                         placeholder={field.placeholder}
                         className={fieldError ? 'border-[var(--status-err)]' : undefined}
                         onChange={e => updateFieldValue(sec.id, field.key, e.target.value)}

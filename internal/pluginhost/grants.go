@@ -44,11 +44,11 @@ type InstalledPluginMeta struct {
 
 // isBuiltinOfficialPlugin 判断是否为仓内内置的官方插件（首次升级自动迁移一次授权）。
 func isBuiltinOfficialPlugin(pluginID string) bool {
-	return pluginID == "SeedCleaner" || pluginID == "EmbyUserManager" || pluginID == "DoubanRankPlus"
+	return pluginID == "SeedCleaner" || pluginID == "EmbyUserManager" || pluginID == "DoubanRankPlus" || pluginID == "WeChatForward"
 }
 
 // ensureInitialGrantsAndMeta 在 Discover 阶段加载每个插件的授权快照与信任元数据；
-// 仅对首次升级且尚未落盘 PluginGrants:<id> 的两款内置官方插件执行一次性自动授权迁移。
+// 仅对首次升级且尚未落盘 PluginGrants:<id> 的仓内内置官方插件执行一次性自动授权迁移。
 func (m *Manager) ensureInitialGrantsAndMeta(ctx context.Context, mp *managedPlugin) {
 	manifest := mp.getManifest()
 	pluginID := manifest.ID

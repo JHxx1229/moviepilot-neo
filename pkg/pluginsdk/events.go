@@ -11,6 +11,7 @@ const (
 	EventDownloadAdded    = "download.added"
 	EventMediaScraped     = "media.scraped"
 	EventMessageAction    = "message.action"
+	EventNoticeMessage    = "notice.message"
 )
 
 var knownPluginEvents = map[string]struct{}{
@@ -19,6 +20,7 @@ var knownPluginEvents = map[string]struct{}{
 	EventDownloadAdded:    {},
 	EventMediaScraped:     {},
 	EventMessageAction:    {},
+	EventNoticeMessage:    {},
 }
 
 // IsKnownPluginEvent 判断事件名是否属于 Plugin API v1 标准可订阅事件。
@@ -35,6 +37,7 @@ func KnownPluginEvents() []string {
 		EventDownloadAdded,
 		EventMediaScraped,
 		EventMessageAction,
+		EventNoticeMessage,
 	}
 }
 
@@ -98,4 +101,16 @@ type MediaScrapedEventData struct {
 	TMDBID     int    `json:"tmdb_id,omitempty"`
 	Season     *int   `json:"season,omitempty"`
 	Episode    *int   `json:"episode,omitempty"`
+}
+
+// NoticeMessageEventData 是 notice.message 通知广播事件的标准脱敏载荷 DTO（供微信消息转发等插件消费）。
+type NoticeMessageEventData struct {
+	Channel  string `json:"channel,omitempty"`
+	MType    string `json:"mtype,omitempty"`
+	Title    string `json:"title,omitempty"`
+	Text     string `json:"text,omitempty"`
+	Image    string `json:"image,omitempty"`
+	Link     string `json:"link,omitempty"`
+	UserID   string `json:"userid,omitempty"`
+	Username string `json:"username,omitempty"`
 }

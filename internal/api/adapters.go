@@ -1120,6 +1120,43 @@ func (a *pluginSubscribeAdapter) AddSubscribeHistory(ctx context.Context, req pl
 	return a.repo.ArchiveSubscribe(ctx, rec)
 }
 
+var _ pluginhost.SubscribeHistoryReader = (*pluginSubscribeAdapter)(nil)
+
+func (a *pluginSubscribeAdapter) ListSubscribeHistory(ctx context.Context, limit int) ([]pluginsdk.SubscribeHistoryItem, error) {
+	if a.db == nil {
+		return []pluginsdk.SubscribeHistoryItem{}, nil
+	}
+	if limit <= 0 {
+		limit = 200
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	rows, err := a.db.Query(
+		ctx,
+		`SELECT id, COALESCE(name,''), COALESCE(year,''), COALESCE(type,''), COALESCE(tmdbid,0), COALESCE(season,0),
+		 COALESCE(poster,''), COALESCE(backdrop,''), COALESCE(date,''), COALESCE(username,''), COALESCE(episode_group,''), COALESCE(total_episode,0)
+		 FROM subscribehistory ORDER BY id DESC LIMIT ?`,
+		limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]pluginsdk.SubscribeHistoryItem, 0, 32)
+	for rows.Next() {
+		var it pluginsdk.SubscribeHistoryItem
+		if err := rows.Scan(
+			&it.ID, &it.Name, &it.Year, &it.Type, &it.TMDBID, &it.Season,
+			&it.Poster, &it.Backdrop, &it.Date, &it.Username, &it.EpisodeGroup, &it.TotalEpisode,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, it)
+	}
+	return out, rows.Err()
+}
+
 func (a *pluginSubscribeAdapter) DeleteUserSubscribes(ctx context.Context, username string) (*pluginsdk.DeleteUserSubscribesResponse, error) {
 	items, err := a.ListSubscribes(ctx, username)
 	if err != nil {
@@ -1171,7 +1208,7 @@ func NewTelegramInteractionHandler(
 				}
 			}
 			if bus != nil {
-				bus.Publish(ctx, domain.EventNoticeMessage, map[string]any{"source": "telegram_ingest", "count": len(ev.Links)})
+				bus.Publish(ctx, domain.EventMessageAction, map[string]any{"source": "telegram_ingest", "count": len(ev.Links)})
 			}
 			return nil
 		},

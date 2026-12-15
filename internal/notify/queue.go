@@ -94,6 +94,7 @@ type QueueOptions struct {
 	MaxRetryDelay  time.Duration
 	DrainTimeout   time.Duration
 	OnError        func(channel string, msg domain.NotificationMessage, err error)
+	OnDispatch     func(msg domain.NotificationMessage)
 	Logger         *slog.Logger
 }
 
@@ -181,6 +182,39 @@ func (d *Dispatcher) SetLogger(l *slog.Logger) {
 	d.mu.Lock()
 	d.opts.Logger = l
 	d.mu.Unlock()
+}
+
+// SetOnDispatch 注入通知分发观察回调（每条消息在 Enqueue / Send 时至多触发一次，用于发布 notice.message 事件供插件转发）。
+func (d *Dispatcher) SetOnDispatch(fn func(msg domain.NotificationMessage)) {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	d.opts.OnDispatch = fn
+	d.mu.Unlock()
+}
+
+// EmitDispatch 在未配置主通知渠道但存在观察者（如 WeChatForward 插件）时，按全局分类开关安全广播通知事件。
+func (d *Dispatcher) EmitDispatch(msg domain.NotificationMessage) {
+	if d == nil || msg.SkipDispatchHook {
+		return
+	}
+	d.mu.RLock()
+	if d.closed {
+		d.mu.RUnlock()
+		return
+	}
+	normCat := normalizeNotificationCategory(msg.MType)
+	if normCat != "" && d.globalSwitchs[normCat] {
+		d.mu.RUnlock()
+		return
+	}
+	cb := d.opts.OnDispatch
+	dispatchMsg := d.prepareDispatchMsgLocked(msg)
+	d.mu.RUnlock()
+	if cb != nil {
+		cb(dispatchMsg)
+	}
 }
 
 func (d *Dispatcher) activeLogger() *slog.Logger {
@@ -518,6 +552,31 @@ func (d *Dispatcher) QueueLen() int {
 	return total
 }
 
+func (d *Dispatcher) prepareDispatchMsgLocked(msg domain.NotificationMessage) domain.NotificationMessage {
+	ch := strings.ToLower(strings.TrimSpace(msg.Channel))
+	if ch == "" {
+		return msg
+	}
+	if tp := strings.TrimSpace(d.channelTypes[ch]); tp != "" {
+		msg.Channel = tp
+	}
+	return msg
+}
+
+func shouldDispatchNotice(msg domain.NotificationMessage, resolveErr error, globallyDisabled bool) bool {
+	if msg.SkipDispatchHook || globallyDisabled {
+		return false
+	}
+	if resolveErr == nil {
+		return true
+	}
+	if errors.Is(resolveErr, ErrChannelNotFound) {
+		ch := strings.ToLower(strings.TrimSpace(msg.Channel))
+		return ch == "" || ch == "wechat" || ch == "wecom"
+	}
+	return false
+}
+
 // Enqueue 非阻塞按目标渠道拆路压入各自独立有界队列；单渠道慢/故障绝不阻塞其他健康渠道。
 func (d *Dispatcher) Enqueue(msg domain.NotificationMessage) error {
 	type fullDrop struct {
@@ -526,25 +585,39 @@ func (d *Dispatcher) Enqueue(msg domain.NotificationMessage) error {
 		qCap int
 	}
 	var (
-		enqueued  int
-		fullDrops []fullDrop
-		logger    *slog.Logger
+		enqueued     int
+		fullDrops    []fullDrop
+		logger       *slog.Logger
+		onDispatch   func(domain.NotificationMessage)
+		onError      func(string, domain.NotificationMessage, error)
+		dispatchMsg  domain.NotificationMessage
+		fireDispatch bool
 	)
 	d.mu.Lock()
 	if d.closed {
 		d.mu.Unlock()
 		return ErrDispatcherClosed
 	}
-	targetKeys, err := d.resolveTargetKeysLocked(msg.Channel, msg.MType)
+	onDispatch = d.opts.OnDispatch
+	onError = d.opts.OnError
+	targetKeys, globallyDisabled, err := d.resolveTargetKeysLocked(msg.Channel, msg.MType)
+	dispatchMsg = d.prepareDispatchMsgLocked(msg)
+	fireDispatch = onDispatch != nil && shouldDispatchNotice(dispatchMsg, err, globallyDisabled)
 	if err != nil {
 		d.mu.Unlock()
-		if d.opts.OnError != nil {
-			d.opts.OnError(msg.Channel, msg, err)
+		if fireDispatch {
+			onDispatch(dispatchMsg)
+		}
+		if onError != nil {
+			onError(msg.Channel, msg, err)
 		}
 		return nil
 	}
 	if len(targetKeys) == 0 {
 		d.mu.Unlock()
+		if fireDispatch {
+			onDispatch(dispatchMsg)
+		}
 		return nil
 	}
 	logger = d.opts.Logger
@@ -576,6 +649,10 @@ func (d *Dispatcher) Enqueue(msg domain.NotificationMessage) error {
 			)
 		}
 	}
+	// 单主渠道队满不应拖累外部通知插件观察者
+	if fireDispatch {
+		onDispatch(dispatchMsg)
+	}
 	if enqueued == 0 {
 		return ErrQueueFull
 	}
@@ -584,12 +661,47 @@ func (d *Dispatcher) Enqueue(msg domain.NotificationMessage) error {
 
 // Send 同步发送通知消息（含 4xx 不重试、网络/5xx/429 退避重试），实现 domain.NotificationSender。
 func (d *Dispatcher) Send(ctx context.Context, msg domain.NotificationMessage) (string, error) {
-	targets, err := d.resolveTargetsForMessage(msg.Channel, msg.MType)
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+	}
+
+	d.mu.RLock()
+	if d.closed {
+		d.mu.RUnlock()
+		return "", ErrDispatcherClosed
+	}
+	onDispatch := d.opts.OnDispatch
+	onError := d.opts.OnError
+	targetKeys, globallyDisabled, err := d.resolveTargetKeysLocked(msg.Channel, msg.MType)
+	dispatchMsg := d.prepareDispatchMsgLocked(msg)
+	fireDispatch := onDispatch != nil && shouldDispatchNotice(dispatchMsg, err, globallyDisabled)
+	var targets []ChannelDriver
+	if err == nil && len(targetKeys) > 0 {
+		targets = make([]ChannelDriver, 0, len(targetKeys))
+		for _, k := range targetKeys {
+			if drv, ok := d.channels[k]; ok {
+				targets = append(targets, drv)
+			}
+		}
+	}
+	d.mu.RUnlock()
+
 	if err != nil {
+		if fireDispatch {
+			onDispatch(dispatchMsg)
+		}
 		return "", err
 	}
 	if len(targets) == 0 {
+		if fireDispatch {
+			onDispatch(dispatchMsg)
+		}
 		return "", nil
+	}
+	if fireDispatch {
+		onDispatch(dispatchMsg)
 	}
 	if len(targets) == 1 {
 		return d.sendWithRetry(ctx, targets[0], msg)
@@ -607,21 +719,23 @@ func (d *Dispatcher) Send(ctx context.Context, msg domain.NotificationMessage) (
 		go func(driver ChannelDriver) {
 			defer wg.Done()
 			id, serr := d.sendWithRetry(ctx, driver, msg)
-			mu.Lock()
-			defer mu.Unlock()
 			if serr != nil {
+				mu.Lock()
 				if firstErr == nil {
 					firstErr = serr
 				}
-				if d.opts.OnError != nil {
-					d.opts.OnError(driver.Name(), msg, serr)
+				mu.Unlock()
+				if onError != nil {
+					onError(driver.Name(), msg, serr)
 				}
 				return
 			}
+			mu.Lock()
 			succeeded++
 			if firstID == "" && id != "" {
 				firstID = id
 			}
+			mu.Unlock()
 		}(drv)
 	}
 	wg.Wait()
@@ -647,10 +761,10 @@ func (d *Dispatcher) Edit(ctx context.Context, msg domain.NotificationMessage) e
 	return firstErr
 }
 
-func (d *Dispatcher) resolveTargetKeysLocked(channel, mtype string) ([]string, error) {
+func (d *Dispatcher) resolveTargetKeysLocked(channel, mtype string) ([]string, bool, error) {
 	normCat := normalizeNotificationCategory(mtype)
 	if normCat != "" && d.globalSwitchs[normCat] {
-		return nil, nil
+		return nil, true, nil
 	}
 
 	ch := strings.ToLower(strings.TrimSpace(channel))
@@ -658,10 +772,10 @@ func (d *Dispatcher) resolveTargetKeysLocked(channel, mtype string) ([]string, e
 		if _, ok := d.channels[ch]; ok {
 			if normCat != "" {
 				if swSet := d.channelSwitchs[ch]; len(swSet) > 0 && !swSet[normCat] {
-					return nil, nil
+					return nil, false, nil
 				}
 			}
-			return []string{ch}, nil
+			return []string{ch}, false, nil
 		}
 		names := make([]string, 0)
 		matchedByType := false
@@ -684,12 +798,12 @@ func (d *Dispatcher) resolveTargetKeysLocked(channel, mtype string) ([]string, e
 					out = append(out, k)
 				}
 			}
-			return out, nil
+			return out, false, nil
 		}
-		return nil, fmt.Errorf("%w: %s", ErrChannelNotFound, channel)
+		return nil, false, fmt.Errorf("%w: %s", ErrChannelNotFound, channel)
 	}
 	if len(d.channels) == 0 {
-		return nil, ErrChannelNotFound
+		return nil, false, ErrChannelNotFound
 	}
 	names := make([]string, 0, len(d.channels))
 	for k := range d.channels {
@@ -705,14 +819,14 @@ func (d *Dispatcher) resolveTargetKeysLocked(channel, mtype string) ([]string, e
 		}
 		out = append(out, k)
 	}
-	return out, nil
+	return out, false, nil
 }
 
 func (d *Dispatcher) resolveTargetsForMessage(channel, mtype string) ([]ChannelDriver, error) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 
-	keys, err := d.resolveTargetKeysLocked(channel, mtype)
+	keys, _, err := d.resolveTargetKeysLocked(channel, mtype)
 	if err != nil || len(keys) == 0 {
 		return nil, err
 	}

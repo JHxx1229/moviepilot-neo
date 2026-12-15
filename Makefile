@@ -26,7 +26,7 @@ build-linux:
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/$(APP_NAME)-linux-amd64 ./cmd/mp-neo
 
 build-plugins:
-	@mkdir -p bin/plugins/EmbyUserManager bin/plugins/SeedCleaner bin/plugins/DoubanRankPlus
+	@mkdir -p bin/plugins/EmbyUserManager bin/plugins/SeedCleaner bin/plugins/DoubanRankPlus bin/plugins/WeChatForward
 	CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o bin/plugins/EmbyUserManager/embyusermanager ./plugins/embyusermanager
 	cp plugins/embyusermanager/manifest.yaml bin/plugins/EmbyUserManager/
 	@if [ -d plugins/embyusermanager/ui/dist ]; then mkdir -p bin/plugins/EmbyUserManager/ui && cp -R plugins/embyusermanager/ui/dist bin/plugins/EmbyUserManager/ui/; fi
@@ -36,18 +36,24 @@ build-plugins:
 	CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o bin/plugins/DoubanRankPlus/doubanrankplus ./plugins/doubanrankplus
 	cp plugins/doubanrankplus/manifest.yaml plugins/doubanrankplus/icon.png bin/plugins/DoubanRankPlus/
 	@if [ -d plugins/doubanrankplus/ui/dist ]; then mkdir -p bin/plugins/DoubanRankPlus/ui && cp -R plugins/doubanrankplus/ui/dist bin/plugins/DoubanRankPlus/ui/; fi
+	CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o bin/plugins/WeChatForward/wechatforward ./plugins/wechatforward
+	cp plugins/wechatforward/manifest.yaml plugins/wechatforward/icon.png bin/plugins/WeChatForward/
+	@if [ -d plugins/wechatforward/ui/dist ]; then rm -rf bin/plugins/WeChatForward/ui/dist && mkdir -p bin/plugins/WeChatForward/ui && cp -R plugins/wechatforward/ui/dist bin/plugins/WeChatForward/ui/; fi
 
 build-plugins-linux:
-	@mkdir -p bin/plugins-linux-amd64/EmbyUserManager bin/plugins-linux-amd64/SeedCleaner bin/plugins-linux-amd64/DoubanRankPlus
+	@mkdir -p bin/plugins-linux-amd64/EmbyUserManager bin/plugins-linux-amd64/SeedCleaner bin/plugins-linux-amd64/DoubanRankPlus bin/plugins-linux-amd64/WeChatForward
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o bin/plugins-linux-amd64/EmbyUserManager/embyusermanager ./plugins/embyusermanager
 	cp plugins/embyusermanager/manifest.yaml bin/plugins-linux-amd64/EmbyUserManager/
-	@if [ -d plugins/embyusermanager/ui/dist ]; then mkdir -p bin/plugins-linux-amd64/EmbyUserManager/ui && cp -R plugins/embyusermanager/ui/dist bin/plugins-linux-amd64/EmbyUserManager/ui/; fi
+	@if [ -d plugins/embyusermanager/ui/dist ]; then rm -rf bin/plugins-linux-amd64/EmbyUserManager/ui/dist && mkdir -p bin/plugins-linux-amd64/EmbyUserManager/ui && cp -R plugins/embyusermanager/ui/dist bin/plugins-linux-amd64/EmbyUserManager/ui/; fi
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o bin/plugins-linux-amd64/SeedCleaner/seedcleaner ./plugins/seedcleaner
 	cp plugins/seedcleaner/manifest.yaml bin/plugins-linux-amd64/SeedCleaner/
-	@if [ -d plugins/seedcleaner/ui/dist ]; then mkdir -p bin/plugins-linux-amd64/SeedCleaner/ui && cp -R plugins/seedcleaner/ui/dist bin/plugins-linux-amd64/SeedCleaner/ui/; fi
+	@if [ -d plugins/seedcleaner/ui/dist ]; then rm -rf bin/plugins-linux-amd64/SeedCleaner/ui/dist && mkdir -p bin/plugins-linux-amd64/SeedCleaner/ui && cp -R plugins/seedcleaner/ui/dist bin/plugins-linux-amd64/SeedCleaner/ui/; fi
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o bin/plugins-linux-amd64/DoubanRankPlus/doubanrankplus ./plugins/doubanrankplus
 	cp plugins/doubanrankplus/manifest.yaml plugins/doubanrankplus/icon.png bin/plugins-linux-amd64/DoubanRankPlus/
-	@if [ -d plugins/doubanrankplus/ui/dist ]; then mkdir -p bin/plugins-linux-amd64/DoubanRankPlus/ui && cp -R plugins/doubanrankplus/ui/dist bin/plugins-linux-amd64/DoubanRankPlus/ui/; fi
+	@if [ -d plugins/doubanrankplus/ui/dist ]; then rm -rf bin/plugins-linux-amd64/DoubanRankPlus/ui/dist && mkdir -p bin/plugins-linux-amd64/DoubanRankPlus/ui && cp -R plugins/doubanrankplus/ui/dist bin/plugins-linux-amd64/DoubanRankPlus/ui/; fi
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o bin/plugins-linux-amd64/WeChatForward/wechatforward ./plugins/wechatforward
+	cp plugins/wechatforward/manifest.yaml plugins/wechatforward/icon.png bin/plugins-linux-amd64/WeChatForward/
+	@if [ -d plugins/wechatforward/ui/dist ]; then rm -rf bin/plugins-linux-amd64/WeChatForward/ui/dist && mkdir -p bin/plugins-linux-amd64/WeChatForward/ui && cp -R plugins/wechatforward/ui/dist bin/plugins-linux-amd64/WeChatForward/ui/; fi
 
 test-sdk:
 	cd pkg/pluginsdk && CGO_ENABLED=1 go test -race -count=1 ./...
@@ -65,7 +71,7 @@ web-build:
 	cd web && pnpm install --frozen-lockfile && pnpm build
 
 unraid-hot:
-	@if [ ! -f web/dist/index.html ] || [ -n "$$(find web/src -newer web/dist/index.html -print -quit 2>/dev/null)" ]; then \
+	@if [ ! -f web/dist/index.html ] || [ -n "$$(find web/src plugins/*/ui/src -newer web/dist/index.html -print -quit 2>/dev/null)" ]; then \
 		echo "[unraid-hot] 检测到前端变更或缺少 dist，先构建 web/dist..."; \
 		cd web && pnpm build; \
 	fi
@@ -84,7 +90,7 @@ unraid-hot:
 
 unraid-hot-plugins: build-plugins-linux
 	@echo "[unraid-hot-plugins] 正在同步内置插件至 $(UNRAID_HOST):$(UNRAID_CONFIG_DIR)/plugins/..."
-	@tar -C bin/plugins-linux-amd64 -cf - . | ssh $(UNRAID_HOST) 'set -e; tar -C $(UNRAID_CONFIG_DIR)/plugins -xf - && chown -R 99:100 $(UNRAID_CONFIG_DIR)/plugins/EmbyUserManager $(UNRAID_CONFIG_DIR)/plugins/SeedCleaner $(UNRAID_CONFIG_DIR)/plugins/DoubanRankPlus 2>/dev/null || true'
+	@tar -C bin/plugins-linux-amd64 -cf - . | ssh $(UNRAID_HOST) 'set -e; tar -C $(UNRAID_CONFIG_DIR)/plugins -xf - && chown -R 99:100 $(UNRAID_CONFIG_DIR)/plugins/EmbyUserManager $(UNRAID_CONFIG_DIR)/plugins/SeedCleaner $(UNRAID_CONFIG_DIR)/plugins/DoubanRankPlus $(UNRAID_CONFIG_DIR)/plugins/WeChatForward 2>/dev/null || true'
 	@ssh $(UNRAID_HOST) 'docker restart $(UNRAID_CONTAINER) >/dev/null'
 	@echo "[unraid-hot-plugins] 插件已同步并重启 $(UNRAID_CONTAINER)"
 
@@ -93,6 +99,7 @@ unraid-hot-full:
 	cd plugins/embyusermanager/ui && npm run build
 	cd plugins/seedcleaner/ui && npm run build
 	cd plugins/doubanrankplus/ui && npm run build
+	cd plugins/wechatforward/ui && npm run build
 	$(MAKE) unraid-hot-plugins
 	$(MAKE) unraid-hot
 

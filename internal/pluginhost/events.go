@@ -1,12 +1,16 @@
 package pluginhost
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 	"github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk"
@@ -17,7 +21,52 @@ const (
 	EventQueueCapacity = 64
 	// EventDeliveryTimeout 是单次向插件 /_internal/event 投递事件的硬超时上限。
 	EventDeliveryTimeout = 2 * time.Second
+
+	maxNoticeTitleRunes = 512
+	maxNoticeTextRunes  = 8192
+	maxNoticeURLRunes   = 2048
+	maxNoticeMetaRunes  = 256
+	maxPrimaryKeyRunes  = 128
 )
+
+// isHostReservedEvent 禁止插件通过 /host/v1/events/emit 伪造宿主级安全/通知/系统事件。
+func isHostReservedEvent(evType string) bool {
+	switch strings.ToLower(strings.TrimSpace(evType)) {
+	case strings.ToLower(string(domain.EventNoticeMessage)),
+		strings.ToLower(string(domain.EventAuthIntercept)),
+		strings.ToLower(string(domain.EventSubscribeIntercept)),
+		strings.ToLower(string(domain.EventPluginReloaded)),
+		strings.ToLower(string(domain.EventConfigUpdated)),
+		strings.ToLower(string(domain.EventSystemError)):
+		return true
+	default:
+		return false
+	}
+}
+
+func requiredPermissionForEvent(evType string) string {
+	if evType == pluginsdk.EventNoticeMessage {
+		return pluginsdk.PermNotifyRead
+	}
+	return ""
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 || len(s) <= maxRunes {
+		return s
+	}
+	if utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	n := 0
+	for idx := range s {
+		if n == maxRunes {
+			return s[:idx]
+		}
+		n++
+	}
+	return s
+}
 
 // BindEventBus 订阅 L1 EventBus 并按 manifest.events 白名单将标准事件扇出到各运行中插件。
 // 投递语义为「至多一次（at-most-once）」：每插件有界队列 64、单次 2s 超时，队列满或重启期间事件不阻塞主流程。
@@ -45,6 +94,11 @@ func (m *Manager) convertDomainEvent(ev domain.Event) (pluginsdk.PluginEvent, bo
 
 	payloadMap := toPayloadMap(ev.Payload)
 	cleanPayload, primaryKey := sanitizeEventPayload(evType, payloadMap)
+	if evType == pluginsdk.EventNoticeMessage {
+		if strings.TrimSpace(anyToString(cleanPayload["title"])) == "" && strings.TrimSpace(anyToString(cleanPayload["text"])) == "" {
+			return pluginsdk.PluginEvent{}, false
+		}
+	}
 
 	ts := ev.Timestamp
 	if ts.IsZero() {
@@ -54,7 +108,7 @@ func (m *Manager) convertDomainEvent(ev domain.Event) (pluginsdk.PluginEvent, bo
 		Seq:        m.eventSeq.Add(1),
 		ID:         ev.ID,
 		Type:       evType,
-		PrimaryKey: primaryKey,
+		PrimaryKey: truncateRunes(primaryKey, maxPrimaryKeyRunes),
 		Source:     ev.Source,
 		TraceID:    ev.TraceID,
 		Timestamp:  ts,
@@ -133,12 +187,27 @@ func (m *Manager) startPluginEventWorker(mp *managedPlugin) (chan pluginsdk.Plug
 }
 
 func (m *Manager) runningEventPlugins(eventType string) []*managedPlugin {
+	reqPerm := requiredPermissionForEvent(eventType)
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	var targets []*managedPlugin
 	for _, mp := range m.plugins {
 		mp.mu.RLock()
 		ok := mp.state == StateRunning && mp.runtime != nil && mp.manifest.SubscribesEvent(eventType)
+		if ok && reqPerm != "" {
+			if !mp.manifest.HasPermission(reqPerm) || mp.grants == nil {
+				ok = false
+			} else {
+				granted := false
+				for _, g := range mp.grants.Granted {
+					if g == reqPerm {
+						granted = true
+						break
+					}
+				}
+				ok = granted
+			}
+		}
 		mp.mu.RUnlock()
 		if ok {
 			targets = append(targets, mp)
@@ -162,8 +231,10 @@ func toPayloadMap(v any) map[string]any {
 	if err != nil {
 		return map[string]any{}
 	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
 	var out map[string]any
-	if err := json.Unmarshal(raw, &out); err != nil || out == nil {
+	if err := dec.Decode(&out); err != nil || out == nil {
 		return map[string]any{}
 	}
 	return out
@@ -235,6 +306,47 @@ func sanitizeEventPayload(evType string, in map[string]any) (map[string]any, str
 		}
 		return toPayloadMap(dto), dto.TargetPath
 
+	case pluginsdk.EventNoticeMessage:
+		channel := truncateRunes(strings.TrimSpace(anyToString(in["channel"])), maxNoticeMetaRunes)
+		mtype := truncateRunes(strings.TrimSpace(anyToString(in["mtype"])), maxNoticeMetaRunes)
+		title := truncateRunes(anyToString(in["title"]), maxNoticeTitleRunes)
+		text := truncateRunes(anyToString(in["text"]), maxNoticeTextRunes)
+		image := truncateRunes(strings.TrimSpace(anyToString(in["image"])), maxNoticeURLRunes)
+		link := truncateRunes(strings.TrimSpace(anyToString(in["link"])), maxNoticeURLRunes)
+		userid := truncateRunes(strings.TrimSpace(anyToString(in["userid"])), maxNoticeMetaRunes)
+		username := truncateRunes(strings.TrimSpace(anyToString(firstAny(in["username"], in["user"]))), maxNoticeMetaRunes)
+
+		out := make(map[string]any, 8)
+		if channel != "" {
+			out["channel"] = channel
+		}
+		if mtype != "" {
+			out["mtype"] = mtype
+		}
+		if title != "" {
+			out["title"] = title
+		}
+		if text != "" {
+			out["text"] = text
+		}
+		if image != "" {
+			out["image"] = image
+		}
+		if link != "" {
+			out["link"] = link
+		}
+		if userid != "" {
+			out["userid"] = userid
+		}
+		if username != "" {
+			out["username"] = username
+		}
+		pk := title
+		if pk == "" {
+			pk = mtype
+		}
+		return out, truncateRunes(pk, maxPrimaryKeyRunes)
+
 	default:
 		// message.action 等：清理潜在敏感凭据键后透传
 		clean := make(map[string]any, len(in))
@@ -269,6 +381,17 @@ func anyToString(v any) string {
 	switch x := v.(type) {
 	case string:
 		return x
+	case json.Number:
+		return x.String()
+	case float64:
+		if !math.IsNaN(x) && !math.IsInf(x, 0) && math.Trunc(x) == x && x >= -9007199254740992 && x <= 9007199254740992 {
+			return strconv.FormatInt(int64(x), 10)
+		}
+		return strconv.FormatFloat(x, 'f', -1, 64)
+	case int:
+		return strconv.Itoa(x)
+	case int64:
+		return strconv.FormatInt(x, 10)
 	case fmt.Stringer:
 		return x.String()
 	default:

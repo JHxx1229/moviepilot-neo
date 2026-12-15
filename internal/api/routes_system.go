@@ -1149,9 +1149,10 @@ func (s *Server) handleNotificationTest(w http.ResponseWriter, r *http.Request) 
 	msg := domain.NotificationMessage{
 		Channel: req.Channel,
 		// 连通性测试不绑定业务分类，避免被渠道的 switchs（如缺少"系统"分类）静默过滤导致假成功
-		MType: "",
-		Title: req.Title,
-		Text:  req.Text,
+		MType:            "",
+		Title:            req.Title,
+		Text:             req.Text,
+		SkipDispatchHook: true,
 	}
 	if req.RichMessage != nil {
 		if *req.RichMessage {

@@ -47,6 +47,7 @@ const (
 	PermMediaServerRead  = "mediaserver:read"
 	PermMediaServerWrite = "mediaserver:write"
 	PermTransferRead     = "transfer:read"
+	PermNotifyRead       = "notify:read"
 	PermNotifySend       = "notify:send"
 	PermSubscribeRead    = "subscribe:read"
 	PermSubscribeWrite   = "subscribe:write"
@@ -118,6 +119,7 @@ var (
 		{Permission: PermMediaServerRead, Label: "读取媒体服信息", RiskLevel: RiskLevelLow, Description: "读取 Emby / Jellyfin / Plex 媒体库及用户只读摘要（不暴露 API Key）。"},
 		{Permission: PermMediaServerWrite, Label: "修改媒体服与触发刷新", RiskLevel: RiskLevelMedium, Description: "可触发媒体库局部/全局刷新或管理媒体服用户策略（API Key 留在宿主）。"},
 		{Permission: PermTransferRead, Label: "读取整理历史与安全索引", RiskLevel: RiskLevelLow, Description: "按游标读取媒体整理历史记录及 115 上云安全锁状态。"},
+		{Permission: PermNotifyRead, Label: "读取系统通知事件", RiskLevel: RiskLevelMedium, Description: "订阅宿主发出的 notice.message 系统通知内容（含通知标题、正文与接收用户标识）。"},
 		{Permission: PermNotifySend, Label: "发送与编辑系统通知", RiskLevel: RiskLevelMedium, Description: "通过宿主已配置的通知渠道发送或原地编辑消息卡片。"},
 		{Permission: PermSubscribeRead, Label: "读取订阅列表", RiskLevel: RiskLevelLow, Description: "查询系统或用户的影视订阅列表。"},
 		{Permission: PermSubscribeWrite, Label: "创建与删除订阅", RiskLevel: RiskLevelMedium, Description: "代表系统提交正式订阅、归档订阅历史或删除用户订阅。"},

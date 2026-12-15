@@ -65,6 +65,11 @@ type SubscribeGateway interface {
 	DeleteUserSubscribes(ctx context.Context, username string) (*pluginsdk.DeleteUserSubscribesResponse, error)
 }
 
+// SubscribeHistoryReader 可选窄接口：供微信消息转发等插件按 id 倒序只读查询已完成订阅历史。
+type SubscribeHistoryReader interface {
+	ListSubscribeHistory(ctx context.Context, limit int) ([]pluginsdk.SubscribeHistoryItem, error)
+}
+
 // NotifyGateway 封装发送与原地编辑通知（含 Telegram 海报 + 三按钮及审批人鉴权）。
 type NotifyGateway interface {
 	SendMessage(ctx context.Context, req pluginsdk.NotifyMessageRequest) (*pluginsdk.NotifySendResponse, error)
@@ -220,6 +225,20 @@ type DomainNotifyAdapter struct {
 	ApproverFunc func(ctx context.Context, req pluginsdk.CheckTGApproverRequest) (bool, error)
 }
 
+type skipNotifyDispatchCtxKey struct{}
+
+func withSkipNotifyDispatch(ctx context.Context) context.Context {
+	return context.WithValue(ctx, skipNotifyDispatchCtxKey{}, true)
+}
+
+func shouldSkipNotifyDispatch(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(skipNotifyDispatchCtxKey{}).(bool)
+	return v
+}
+
 // SendMessage 转换并发信。
 func (a DomainNotifyAdapter) SendMessage(ctx context.Context, req pluginsdk.NotifyMessageRequest) (*pluginsdk.NotifySendResponse, error) {
 	if a.Sender == nil {
@@ -238,14 +257,15 @@ func (a DomainNotifyAdapter) SendMessage(ctx context.Context, req pluginsdk.Noti
 		buttons = append(buttons, drow)
 	}
 	msgID, err := a.Sender.Send(ctx, domain.NotificationMessage{
-		Channel: req.Channel,
-		MType:   req.MType,
-		Title:   req.Title,
-		Text:    req.Text,
-		Image:   req.Image,
-		Link:    req.Link,
-		UserID:  req.UserID,
-		Buttons: buttons,
+		Channel:          req.Channel,
+		MType:            req.MType,
+		Title:            req.Title,
+		Text:             req.Text,
+		Image:            req.Image,
+		Link:             req.Link,
+		UserID:           req.UserID,
+		Buttons:          buttons,
+		SkipDispatchHook: shouldSkipNotifyDispatch(ctx),
 	})
 	if err != nil {
 		return &pluginsdk.NotifySendResponse{Success: false, Message: err.Error()}, err

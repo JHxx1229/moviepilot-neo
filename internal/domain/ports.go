@@ -189,8 +189,9 @@ type NotificationMessage struct {
 	ParseMode    string           `json:"parse_mode,omitempty"`    // 可选：HTML / MarkdownV2
 	RichHTML     string           `json:"rich_html,omitempty"`     // 可选：Telegram Bot API 10.1+ 自定义 Rich HTML
 	RichMarkdown string           `json:"rich_markdown,omitempty"` // 可选：Telegram Bot API 10.1+ 自定义 Rich Markdown
-	ForcePlain   bool             `json:"force_plain,omitempty"`   // 为 true 时跳过 sendRichMessage 直接走传统渠道
-	ForceRich    bool             `json:"force_rich,omitempty"`    // 为 true 时优先走 sendRichMessage（用于未保存草稿测试）
+	ForcePlain       bool             `json:"force_plain,omitempty"`   // 为 true 时跳过 sendRichMessage 直接走传统渠道
+	ForceRich        bool             `json:"force_rich,omitempty"`    // 为 true 时优先走 sendRichMessage（用于未保存草稿测试）
+	SkipDispatchHook bool             `json:"-"`                       // 内部防环/测试标记：为 true 时不触发 OnDispatch 通知观察回调
 }
 
 // ActionButton 表示交互式卡片按钮（如 TG 删片确认 / 求片审批）。

@@ -1,0 +1,38 @@
+api_version: 1
+runtime: binary
+id: WeChatForward
+storage_namespace: WeChatForward
+name: 微信消息转发
+version: 2.8.0
+min_core_version: 2.0.0
+description: 微信消息转发（Go 原生移植）：监听系统通知事件，按正则将消息精准转发至多个企业微信应用，支持忽略 userid、特定消息指定用户、自定义额外消息（防重复/订阅查重/订阅完成查历史）及规则推演测试。
+author: thsrite (Go port)
+author_url: https://github.com/thsrite/MoviePilot-Plugins
+icon: icon.png
+label: 消息通知,企业微信,正则转发
+order: 16
+auth_level: 1
+binary: wechatforward
+permissions:
+  - kv:read
+  - kv:write
+  - config:read
+  - config:write
+  - notify:read
+  - subscribe:read
+  - ui:esm
+events:
+  - notice.message
+resources:
+  max_memory_mb: 128
+sidebar_nav:
+  - nav_key: main
+    title: 微信消息转发
+    icon: activity
+    section: automation
+    permission: manage
+    order: 32
+ui:
+  mode: hybrid
+  esm_entry: ui/dist/index.mjs
+  mount_protocol: legacy_react

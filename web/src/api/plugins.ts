@@ -173,7 +173,7 @@ export interface PluginInstallRequest {
   upload_token?: string
 }
 
-const OFFICIAL_BUILTIN_IDS = new Set(['SeedCleaner', 'EmbyUserManager', 'DoubanRankPlus'])
+const OFFICIAL_BUILTIN_IDS = new Set(['SeedCleaner', 'EmbyUserManager', 'DoubanRankPlus', 'WeChatForward'])
 
 // 100% 对齐 pkg/pluginsdk/manifest.go knownStaticPermRisks
 const BUILTIN_PERMISSION_CATALOG: Record<
@@ -225,6 +225,11 @@ const BUILTIN_PERMISSION_CATALOG: Record<
     name: '读取整理历史与安全索引',
     description: '按游标读取媒体整理历史记录及 115 上云安全锁状态。',
     risk: 'low',
+  },
+  'notify:read': {
+    name: '读取系统通知事件',
+    description: '订阅宿主发出的 notice.message 系统通知内容（含通知标题、正文与接收用户标识）。',
+    risk: 'medium',
   },
   'notify:send': {
     name: '发送与编辑系统通知',

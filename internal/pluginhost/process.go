@@ -573,12 +573,15 @@ func (m *Manager) cleanupAfterExit(mp *managedPlugin, exitErr error) {
 }
 
 func (m *Manager) stopChildProcess(mp *managedPlugin, waitCh chan error) {
-	mp.mu.RLock()
+	mp.mu.Lock()
 	rt := mp.runtime
 	pluginID := mp.manifest.ID
 	evCancel := mp.eventCancel
 	evDone := mp.eventDone
-	mp.mu.RUnlock()
+	mp.eventCh = nil
+	mp.eventCancel = nil
+	mp.eventDone = nil
+	mp.mu.Unlock()
 
 	if evCancel != nil {
 		evCancel()
@@ -593,9 +596,6 @@ func (m *Manager) stopChildProcess(mp *managedPlugin, waitCh chan error) {
 
 	mp.mu.Lock()
 	mp.runtime = nil
-	mp.eventCh = nil
-	mp.eventCancel = nil
-	mp.eventDone = nil
 	mp.state = StateStopped
 	mp.mu.Unlock()
 

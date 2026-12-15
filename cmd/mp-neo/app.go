@@ -244,6 +244,21 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		Capacity: notify.DefaultQueueCapacity,
 		Logger:   notifLog,
 	})
+	notifier.SetOnDispatch(func(msg domain.NotificationMessage) {
+		if bus == nil {
+			return
+		}
+		bus.Publish(context.Background(), domain.EventNoticeMessage, map[string]any{
+			"channel":  msg.Channel,
+			"mtype":    msg.MType,
+			"title":    msg.Title,
+			"text":     msg.Text,
+			"image":    msg.Image,
+			"link":     msg.Link,
+			"userid":   msg.UserID,
+			"username": msg.Username,
+		})
+	})
 	var notifReloadMu sync.Mutex
 	reloadNotifiersLocked := func(c context.Context) *notify.TelegramClient {
 		notifReloadMu.Lock()
@@ -2394,9 +2409,6 @@ func bindNotificationEvents(bus *eventbus.Bus, database *db.DB, notifier *notify
 		return func() {}
 	}
 	enqueue := func(msg domain.NotificationMessage) {
-		if len(notifier.Channels()) == 0 {
-			return
-		}
 		_ = notifier.Enqueue(msg)
 	}
 

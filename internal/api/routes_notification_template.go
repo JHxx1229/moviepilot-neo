@@ -332,9 +332,10 @@ func (s *Server) handleTestNotificationTemplate(w http.ResponseWriter, r *http.R
 			Image:        imgURL,
 			Link:         linkURL,
 			ParseMode:    rendered.ParseMode,
-			RichHTML:     richHTMLToSend,
-			RichMarkdown: richMDToSend,
-			ForcePlain:   forcePlain,
+			RichHTML:         richHTMLToSend,
+			RichMarkdown:     richMDToSend,
+			ForcePlain:       forcePlain,
+			SkipDispatchHook: true,
 		}
 		if _, sendErr := s.deps.Notifier.Send(ctx, msg); sendErr != nil {
 			errMsgs = append(errMsgs, fmt.Sprintf("%s：%s", target.displayName, sendErr.Error()))

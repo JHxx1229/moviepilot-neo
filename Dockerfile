@@ -10,13 +10,15 @@ COPY web/ ./
 COPY plugins/embyusermanager/ui /src/plugins/embyusermanager/ui
 COPY plugins/seedcleaner/ui /src/plugins/seedcleaner/ui
 COPY plugins/doubanrankplus/ui /src/plugins/doubanrankplus/ui
+COPY plugins/wechatforward/ui /src/plugins/wechatforward/ui
 RUN pnpm build
 
-# 复用 web/node_modules/vite 构建官方内置插件 ESM（EmbyUserManager / SeedCleaner / DoubanRankPlus）
+# 复用 web/node_modules/vite 构建官方内置插件 ESM（EmbyUserManager / SeedCleaner / DoubanRankPlus / WeChatForward）
 WORKDIR /src
 RUN cd /src/plugins/embyusermanager/ui && npm run build \
  && cd /src/plugins/seedcleaner/ui && npm run build \
- && cd /src/plugins/doubanrankplus/ui && npm run build
+ && cd /src/plugins/doubanrankplus/ui && npm run build \
+ && cd /src/plugins/wechatforward/ui && npm run build
 
 # ==================== Stage 2: 纯 Go 无 CGO 单静态二进制构建 ====================
 FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS go-builder
@@ -31,6 +33,7 @@ COPY --from=web-builder /src/web/dist ./web/dist
 COPY --from=web-builder /src/plugins/embyusermanager/ui/dist ./plugins/embyusermanager/ui/dist
 COPY --from=web-builder /src/plugins/seedcleaner/ui/dist ./plugins/seedcleaner/ui/dist
 COPY --from=web-builder /src/plugins/doubanrankplus/ui/dist ./plugins/doubanrankplus/ui/dist
+COPY --from=web-builder /src/plugins/wechatforward/ui/dist ./plugins/wechatforward/ui/dist
 
 ARG VERSION=v2.0.0-go
 ARG BUILD_SHA=docker
@@ -38,7 +41,7 @@ ARG BUILD_TIME=unknown
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath \
     -ldflags="-s -w -X 'github.com/4Nest/moviepilot-neo-go/internal/config.AppVersion=${VERSION}' -X 'github.com/4Nest/moviepilot-neo-go/internal/config.BuildSHA=${BUILD_SHA}' -X 'github.com/4Nest/moviepilot-neo-go/internal/config.BuildTime=${BUILD_TIME}'" \
     -o /out/mp-neo ./cmd/mp-neo \
-    && mkdir -p /out/plugins-builtin/EmbyUserManager /out/plugins-builtin/SeedCleaner /out/plugins-builtin/DoubanRankPlus \
+    && mkdir -p /out/plugins-builtin/EmbyUserManager /out/plugins-builtin/SeedCleaner /out/plugins-builtin/DoubanRankPlus /out/plugins-builtin/WeChatForward \
     && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/plugins-builtin/EmbyUserManager/embyusermanager ./plugins/embyusermanager \
     && cp plugins/embyusermanager/manifest.yaml /out/plugins-builtin/EmbyUserManager/ \
     && mkdir -p /out/plugins-builtin/EmbyUserManager/ui && cp -R plugins/embyusermanager/ui/dist /out/plugins-builtin/EmbyUserManager/ui/ \
@@ -50,7 +53,11 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath \
     && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/plugins-builtin/DoubanRankPlus/doubanrankplus ./plugins/doubanrankplus \
     && cp plugins/doubanrankplus/manifest.yaml plugins/doubanrankplus/icon.png /out/plugins-builtin/DoubanRankPlus/ \
     && mkdir -p /out/plugins-builtin/DoubanRankPlus/ui && cp -R plugins/doubanrankplus/ui/dist /out/plugins-builtin/DoubanRankPlus/ui/ \
-    && printf '%s\n' "${VERSION}-${BUILD_SHA}" > /out/plugins-builtin/DoubanRankPlus/.builtin-rev
+    && printf '%s\n' "${VERSION}-${BUILD_SHA}" > /out/plugins-builtin/DoubanRankPlus/.builtin-rev \
+    && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/plugins-builtin/WeChatForward/wechatforward ./plugins/wechatforward \
+    && cp plugins/wechatforward/manifest.yaml plugins/wechatforward/icon.png /out/plugins-builtin/WeChatForward/ \
+    && mkdir -p /out/plugins-builtin/WeChatForward/ui && cp -R plugins/wechatforward/ui/dist /out/plugins-builtin/WeChatForward/ui/ \
+    && printf '%s\n' "${VERSION}-${BUILD_SHA}" > /out/plugins-builtin/WeChatForward/.builtin-rev
 
 # ==================== Stage 3: Unraid 兼容精简运行镜像 ====================
 FROM alpine:3.21

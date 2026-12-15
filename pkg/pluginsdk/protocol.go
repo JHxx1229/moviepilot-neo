@@ -254,6 +254,22 @@ type SubscribeItem struct {
 	Username     string `json:"username,omitempty"`
 }
 
+// SubscribeHistoryItem 表示已归档完成的订阅历史摘要（含海报/背景图与订阅用户）。
+type SubscribeHistoryItem struct {
+	ID           int64  `json:"id"`
+	Name         string `json:"name"`
+	Year         string `json:"year,omitempty"`
+	Type         string `json:"type"`
+	TMDBID       int    `json:"tmdbid,omitempty"`
+	Season       int    `json:"season,omitempty"`
+	Poster       string `json:"poster,omitempty"`
+	Backdrop     string `json:"backdrop,omitempty"`
+	Date         string `json:"date,omitempty"`
+	Username     string `json:"username,omitempty"`
+	EpisodeGroup string `json:"episode_group,omitempty"`
+	TotalEpisode int    `json:"total_episode,omitempty"`
+}
+
 // SubscribeExistsRequest 校验用户是否已存在同媒体订阅。
 type SubscribeExistsRequest struct {
 	Username     string `json:"username"`
