@@ -290,6 +290,7 @@ type AddSubscribeRequest struct {
 	Description   string   `json:"description,omitempty"`
 	TotalEpisode  *int     `json:"total_episode,omitempty"`
 	BestVersion   int      `json:"best_version,omitempty"`
+	SavePath      string   `json:"save_path,omitempty"`
 	Username      string   `json:"username"`
 	ExistOK       bool     `json:"exist_ok"`
 	OwnerScope    bool     `json:"owner_scope"`
@@ -420,48 +421,121 @@ type StorageWriteResponse struct {
 	Message string `json:"message,omitempty"`
 }
 
-// MediaRecognizeRequest 请求宿主调用 NeoLex v2 识别文件名或路径。
+// MediaRecognizeRequest 请求宿主调用 NeoLex v2 识别文件名或路径（可选补充年份/类型/TMDBID/豆瓣ID/季数）。
 type MediaRecognizeRequest struct {
-	Title    string   `json:"title"`
-	Subtitle string   `json:"subtitle,omitempty"`
-	Path     string   `json:"path,omitempty"`
-	DirChain []string `json:"dir_chain,omitempty"`
-	IsFile   bool     `json:"is_file,omitempty"`
+	Title     string   `json:"title"`
+	Subtitle  string   `json:"subtitle,omitempty"`
+	Path      string   `json:"path,omitempty"`
+	DirChain  []string `json:"dir_chain,omitempty"`
+	IsFile    bool     `json:"is_file,omitempty"`
+	Year      string   `json:"year,omitempty"`
+	MediaType string   `json:"media_type,omitempty"` // 电影 | 电视剧 | movie | tv
+	TMDBID    int      `json:"tmdb_id,omitempty"`
+	DoubanID  string   `json:"douban_id,omitempty"`
+	Season    *int     `json:"season,omitempty"`
 }
 
 // MediaRecognizeResponse 返回 NeoLex v2 识别后的结构化媒体信息。
 type MediaRecognizeResponse struct {
-	Title        string   `json:"title,omitempty"`
-	EnTitle      string   `json:"en_title,omitempty"`
-	Year         string   `json:"year,omitempty"`
-	Type         string   `json:"type,omitempty"` // 电影 | 电视剧
-	Season       *int     `json:"season,omitempty"`
-	Episode      *int     `json:"episode,omitempty"`
-	EpisodeEnd   *int     `json:"episode_end,omitempty"`
-	Resolution   string   `json:"resolution,omitempty"`
-	VideoCodec   string   `json:"video_codec,omitempty"`
-	AudioCodec   string   `json:"audio_codec,omitempty"`
-	ReleaseGroup string   `json:"release_group,omitempty"`
-	TMDBID       int      `json:"tmdb_id,omitempty"`
-	IMDBID       string   `json:"imdb_id,omitempty"`
-	Extra        map[string]any `json:"extra,omitempty"`
+	Title           string           `json:"title,omitempty"`
+	EnTitle         string           `json:"en_title,omitempty"`
+	OriginalTitle   string           `json:"original_title,omitempty"`
+	Year            string           `json:"year,omitempty"`
+	Type            string           `json:"type,omitempty"` // 电影 | 电视剧
+	Season          *int             `json:"season,omitempty"`
+	Episode         *int             `json:"episode,omitempty"`
+	EpisodeEnd      *int             `json:"episode_end,omitempty"`
+	Resolution      string           `json:"resolution,omitempty"`
+	VideoCodec      string           `json:"video_codec,omitempty"`
+	AudioCodec      string           `json:"audio_codec,omitempty"`
+	ReleaseGroup    string           `json:"release_group,omitempty"`
+	TMDBID          int              `json:"tmdb_id,omitempty"`
+	IMDBID          string           `json:"imdb_id,omitempty"`
+	DoubanID        string           `json:"douban_id,omitempty"`
+	Poster          string           `json:"poster,omitempty"`
+	Backdrop        string           `json:"backdrop,omitempty"`
+	Overview        string           `json:"overview,omitempty"`
+	VoteAverage     float64          `json:"vote_average,omitempty"`
+	NumberOfSeasons int              `json:"number_of_seasons,omitempty"`
+	Seasons         []map[string]any `json:"seasons,omitempty"`
+	Genres          []string         `json:"genres,omitempty"`
+	GenreIDs        []int            `json:"genre_ids,omitempty"`
+	Category        string           `json:"category,omitempty"`
+	Extra           map[string]any   `json:"extra,omitempty"`
 }
 
 // TMDBMetadataResponse 返回复用宿主 TMDB 缓存与代理查得的元数据（严禁包含 API Key）。
 type TMDBMetadataResponse struct {
-	MediaType     string         `json:"media_type"` // movie | tv
-	TMDBID        int            `json:"tmdb_id"`
-	Title         string         `json:"title"`
-	OriginalTitle string         `json:"original_title,omitempty"`
-	Year          string         `json:"year,omitempty"`
-	Overview      string         `json:"overview,omitempty"`
-	PosterPath    string         `json:"poster_path,omitempty"`
-	BackdropPath  string         `json:"backdrop_path,omitempty"`
-	VoteAverage   float64        `json:"vote_average,omitempty"`
-	IMDBID        string         `json:"imdb_id,omitempty"`
-	Genres        []string       `json:"genres,omitempty"`
-	Seasons       []map[string]any `json:"seasons,omitempty"`
-	Raw           map[string]any `json:"raw,omitempty"`
+	MediaType       string           `json:"media_type"` // movie | tv
+	TMDBID          int              `json:"tmdb_id"`
+	Title           string           `json:"title"`
+	OriginalTitle   string           `json:"original_title,omitempty"`
+	Year            string           `json:"year,omitempty"`
+	Overview        string           `json:"overview,omitempty"`
+	PosterPath      string           `json:"poster_path,omitempty"`
+	BackdropPath    string           `json:"backdrop_path,omitempty"`
+	VoteAverage     float64          `json:"vote_average,omitempty"`
+	IMDBID          string           `json:"imdb_id,omitempty"`
+	Genres          []string         `json:"genres,omitempty"`
+	GenreIDs        []int            `json:"genre_ids,omitempty"`
+	NumberOfSeasons int              `json:"number_of_seasons,omitempty"`
+	Seasons         []map[string]any `json:"seasons,omitempty"`
+	Raw             map[string]any   `json:"raw,omitempty"`
+}
+
+// MediaExistsRequest 查询媒体库（Emby/Jellyfin/本地快照/近期整理）是否已存在影片或缺失集数。
+type MediaExistsRequest struct {
+	Type   string `json:"type"` // 电影 | 电视剧 | movie | tv
+	Title  string `json:"title,omitempty"`
+	Year   string `json:"year,omitempty"`
+	TMDBID int    `json:"tmdb_id,omitempty"`
+	IMDBID string `json:"imdb_id,omitempty"`
+	Season *int   `json:"season,omitempty"`
+}
+
+// MediaExistsResponse 返回媒体库存在性快照（电影存在标识及剧集每季已有集号列表）。
+type MediaExistsResponse struct {
+	MovieExists    bool          `json:"movie_exists"`
+	SeasonEpisodes map[int][]int `json:"season_episodes,omitempty"`
+	QueriedLive    bool          `json:"queried_live,omitempty"`
+}
+
+// DoubanMetadataResponse 返回复用宿主 DoubanClient 查得的豆瓣条目详情与限流信号。
+type DoubanMetadataResponse struct {
+	DoubanID      string   `json:"douban_id"`
+	Title         string   `json:"title,omitempty"`
+	OriginalTitle string   `json:"original_title,omitempty"`
+	Year          string   `json:"year,omitempty"`
+	MediaType     string   `json:"media_type,omitempty"` // movie | tv
+	PosterPath    string   `json:"poster_path,omitempty"`
+	Overview      string   `json:"overview,omitempty"`
+	VoteAverage   float64  `json:"vote_average,omitempty"`
+	IMDBID        string   `json:"imdb_id,omitempty"`
+	Genres        []string `json:"genres,omitempty"`
+	RateLimited   bool     `json:"rate_limited,omitempty"`
+	Error         string   `json:"error,omitempty"`
+}
+
+// TMDBMatchRequest 按标题、年份、媒体类型与季数在宿主 TMDB 侧匹配最佳条目详情。
+type TMDBMatchRequest struct {
+	Name      string `json:"name"`
+	Year      string `json:"year,omitempty"`
+	MediaType string `json:"media_type,omitempty"` // movie | tv | 电影 | 电视剧
+	Season    *int   `json:"season,omitempty"`
+}
+
+// RSSFetchRequest 请求宿主抓取 RSS XML（use_proxy=true 时复用系统 PROXY_HOST，凭据不出宿主）。
+type RSSFetchRequest struct {
+	URL        string `json:"url"`
+	UseProxy   bool   `json:"use_proxy,omitempty"`
+	TimeoutSec int    `json:"timeout_sec,omitempty"`
+}
+
+// RSSFetchResponse 返回抓取到的 RSS 原始文本内容。
+type RSSFetchResponse struct {
+	StatusCode  int    `json:"status_code"`
+	ContentType string `json:"content_type,omitempty"`
+	Body        string `json:"body"`
 }
 
 // TransferHistoryEntry 表示整理历史游标分页的单条记录（供事件丢失补偿）。

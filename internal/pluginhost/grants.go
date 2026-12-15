@@ -42,9 +42,9 @@ type InstalledPluginMeta struct {
 	InstalledBy     string `json:"installed_by,omitempty"`
 }
 
-// isBuiltinOfficialPlugin 判断是否为仓内内置的两款官方插件（首次升级自动迁移一次授权）。
+// isBuiltinOfficialPlugin 判断是否为仓内内置的官方插件（首次升级自动迁移一次授权）。
 func isBuiltinOfficialPlugin(pluginID string) bool {
-	return pluginID == "SeedCleaner" || pluginID == "EmbyUserManager"
+	return pluginID == "SeedCleaner" || pluginID == "EmbyUserManager" || pluginID == "DoubanRankPlus"
 }
 
 // ensureInitialGrantsAndMeta 在 Discover 阶段加载每个插件的授权快照与信任元数据；

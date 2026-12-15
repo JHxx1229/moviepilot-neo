@@ -1,0 +1,45 @@
+api_version: 1
+runtime: binary
+id: DoubanRankPlus
+storage_namespace: DoubanRankPlus
+name: 豆瓣榜单Plus
+version: 2.0.0
+min_core_version: 2.0.0
+description: 豆瓣热门榜单增强版（Go 原生移植）：支持 8 大热门榜与自定义 RSS 路径/类型分流、评分与年份过滤、豆瓣限流自动降级与休眠、Emby/本地媒体库缺季查重、全季订阅及从旧 MP 一键迁移配置与历史。
+author: boeto (Go port)
+author_url: https://github.com/boeto/MoviePilot-Plugins
+icon: icon.png
+label: 豆瓣,榜单,自动订阅
+order: 30
+auth_level: 1
+binary: doubanrankplus
+permissions:
+  - kv:read
+  - kv:write
+  - config:read
+  - config:write
+  - subscribe:read
+  - subscribe:write
+  - mediaserver:read
+  - media:recognize
+  - metadata:read
+  - ui:esm
+resources:
+  max_memory_mb: 256
+cron_jobs:
+  - id: DoubanRankPlus
+    name: 豆瓣榜单Plus定时刷新
+    expr: "0 8 * * *"
+    action: /run
+    description: 按配置周期刷新豆瓣热门榜单与自定义 RSS 并自动过滤添加订阅
+sidebar_nav:
+  - nav_key: main
+    title: 豆瓣榜单Plus
+    icon: sparkles
+    section: automation
+    permission: manage
+    order: 30
+ui:
+  mode: hybrid
+  esm_entry: ui/dist/index.mjs
+  mount_protocol: legacy_react

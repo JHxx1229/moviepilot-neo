@@ -10,6 +10,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -18,6 +20,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/chain"
@@ -29,10 +32,12 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/mcp"
 	"github.com/4Nest/moviepilot-neo-go/internal/mediaserver"
 	"github.com/4Nest/moviepilot-neo-go/internal/metadata"
+	"github.com/4Nest/moviepilot-neo-go/internal/notify"
 	"github.com/4Nest/moviepilot-neo-go/internal/pluginhost"
 	"github.com/4Nest/moviepilot-neo-go/internal/strm"
 	"github.com/4Nest/moviepilot-neo-go/internal/workflow"
 	"github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk"
+	"golang.org/x/net/http/httpproxy"
 )
 
 const pluginStorageStreamTTL = 5 * time.Minute
@@ -52,6 +57,7 @@ type PluginCapabilitiesDeps struct {
 	Recognizer             domain.MediaRecognizer
 	MediaChain             *chain.MediaChain
 	TMDB                   *metadata.TMDBClient
+	Douban                 *metadata.DoubanClient
 	DefaultMediaRoot       string
 	DefaultStrmRoot        string
 	DefaultRedirectBaseURL string
@@ -92,9 +98,18 @@ func NewFullPluginCapabilities(deps PluginCapabilitiesDeps) pluginhost.Capabilit
 	caps.MediaRecognize = &pluginMediaRecognizeAdapter{
 		recognizer: deps.Recognizer,
 		mediaChain: deps.MediaChain,
+		tmdb:       deps.TMDB,
+		douban:     deps.Douban,
+	}
+	caps.MediaPresence = &pluginMediaPresenceAdapter{
+		db: deps.DB,
+		ms: deps.MediaServer,
 	}
 	caps.Metadata = &pluginMetadataAdapter{
-		tmdb: deps.TMDB,
+		tmdb:       deps.TMDB,
+		douban:     deps.Douban,
+		db:         deps.DB,
+		httpClient: deps.HTTPClient,
 	}
 	caps.TransferHistory = &pluginTransferHistoryAdapter{
 		db: deps.DB,
@@ -628,13 +643,42 @@ func (a *pluginStorageAdapter) WriteFile(ctx context.Context, req pluginhost.Sto
 type pluginMediaRecognizeAdapter struct {
 	recognizer domain.MediaRecognizer
 	mediaChain *chain.MediaChain
+	tmdb       *metadata.TMDBClient
+	douban     *metadata.DoubanClient
+}
+
+func formatPluginSeasons(sm map[int][]int) ([]map[string]any, int) {
+	if len(sm) == 0 {
+		return nil, 0
+	}
+	keys := make([]int, 0, len(sm))
+	posCount := 0
+	for k := range sm {
+		keys = append(keys, k)
+		if k > 0 {
+			posCount++
+		}
+	}
+	sort.Ints(keys)
+	seasons := make([]map[string]any, 0, len(keys))
+	for _, k := range keys {
+		seasons = append(seasons, map[string]any{
+			"season_number": k,
+			"episodes":      sm[k],
+			"episode_count": len(sm[k]),
+		})
+	}
+	return seasons, posCount
 }
 
 func (a *pluginMediaRecognizeAdapter) Recognize(ctx context.Context, req pluginsdk.MediaRecognizeRequest) (*pluginsdk.MediaRecognizeResponse, error) {
-	if a.recognizer == nil && a.mediaChain == nil {
+	if a.recognizer == nil && a.mediaChain == nil && a.tmdb == nil && a.douban == nil {
 		return nil, errors.New("媒体识别引擎未初始化")
 	}
 	title := strings.TrimSpace(req.Title)
+	yearHint := strings.TrimSpace(req.Year)
+	doubanID := strings.TrimSpace(req.DoubanID)
+	reqMediaType := domain.NormalizeMediaType(req.MediaType)
 	dirChain := append([]string(nil), req.DirChain...)
 	isFile := req.IsFile
 	if req.Path != "" {
@@ -652,46 +696,138 @@ func (a *pluginMediaRecognizeAdapter) Recognize(ctx context.Context, req plugins
 		}
 		isFile = true
 	}
-	if title == "" {
+	if title == "" && req.TMDBID <= 0 && doubanID == "" {
 		return nil, errors.New("title 与 path 不能同时为空")
 	}
 
 	var parsed *domain.ParsedMedia
 	var mediaInfo *domain.MediaInfo
 	var err error
-	if a.mediaChain != nil {
-		rCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-		parsed, mediaInfo, err = a.mediaChain.Recognize(rCtx, title, req.Subtitle, dirChain, isFile)
-		cancel()
+
+	// 若仅传入 DoubanID，先借助宿主豆瓣客户端回填标题/年份/类型，避免空输入静默返回空结果
+	if title == "" && req.TMDBID <= 0 && doubanID != "" {
+		if a.douban == nil {
+			return nil, errors.New("未配置豆瓣客户端，无法仅通过 douban_id 识别")
+		}
+		dInfo, derr := a.douban.GetSubject(ctx, metadata.ExtractDoubanID(doubanID))
+		if derr != nil {
+			return nil, derr
+		}
+		if dInfo == nil || strings.TrimSpace(dInfo.Title) == "" {
+			return nil, fmt.Errorf("未找到豆瓣条目: %s", doubanID)
+		}
+		title = strings.TrimSpace(dInfo.Title)
+		if yearHint == "" {
+			yearHint = strings.TrimSpace(dInfo.Year)
+		}
+		if reqMediaType == domain.MediaTypeUnknown && dInfo.Type != domain.MediaTypeUnknown {
+			reqMediaType = dInfo.Type
+		}
 	}
-	if parsed == nil && a.recognizer != nil {
+
+	// 若调用方显式指定了 TMDBID，直接查 TMDB 详情（未指定类型时优先电影、失败回退剧集），仅此时预先 Parse 保留季号
+	if req.TMDBID > 0 && a.tmdb != nil {
+		if title != "" && a.recognizer != nil {
+			parsed, _ = a.recognizer.Parse(ctx, title, req.Subtitle, dirChain, isFile)
+		}
+		mt := reqMediaType
+		if mt == domain.MediaTypeUnknown && parsed != nil {
+			mt = parsed.Type
+		}
+		var mi *domain.MediaInfo
+		var derr error
+		if mt == domain.MediaTypeUnknown {
+			detail, err1 := a.tmdb.GetDetail(ctx, domain.MediaTypeMovie, req.TMDBID, 0, "")
+			if err1 == nil && detail != nil {
+				m := detail.Media
+				mi = &m
+			} else {
+				tvDetail, err2 := a.tmdb.GetDetail(ctx, domain.MediaTypeTV, req.TMDBID, 0, "")
+				if err2 == nil && tvDetail != nil {
+					m := tvDetail.Media
+					mi = &m
+				} else {
+					derr = err1
+				}
+			}
+		} else {
+			detail, err1 := a.tmdb.GetDetail(ctx, mt, req.TMDBID, 0, "")
+			if err1 == nil && detail != nil {
+				m := detail.Media
+				mi = &m
+			} else {
+				derr = err1
+			}
+		}
+		if mi != nil {
+			mediaInfo = mi
+		} else if title == "" && derr != nil {
+			err = derr
+		}
+	}
+
+	if mediaInfo == nil && a.mediaChain != nil && title != "" {
+		recTitle := title
+		if yearHint != "" && !strings.Contains(recTitle, yearHint) {
+			recTitle = recTitle + " (" + yearHint + ")"
+		}
+		rCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		p2, mi2, rerr := a.mediaChain.Recognize(rCtx, recTitle, req.Subtitle, dirChain, isFile)
+		cancel()
+		if p2 != nil {
+			parsed = p2
+		}
+		mediaInfo = mi2
+		err = rerr
+	}
+	if parsed == nil && a.recognizer != nil && title != "" {
 		parsed, err = a.recognizer.Parse(ctx, title, req.Subtitle, dirChain, isFile)
 	}
-	if err != nil && parsed == nil {
+	if err != nil && parsed == nil && mediaInfo == nil {
 		return nil, err
-	}
-	if parsed == nil {
-		return &pluginsdk.MediaRecognizeResponse{Title: title}, nil
 	}
 
 	res := &pluginsdk.MediaRecognizeResponse{
-		Title:        parsed.Title,
-		EnTitle:      parsed.ENName,
-		Year:         parsed.Year,
-		Type:         string(parsed.Type),
-		Season:       parsed.BeginSeason,
-		Episode:      parsed.BeginEpisode,
-		EpisodeEnd:   parsed.EndEpisode,
-		Resolution:   parsed.ResourcePix,
-		VideoCodec:   parsed.VideoEncode,
-		AudioCodec:   parsed.AudioEncode,
-		ReleaseGroup: parsed.ResourceTeam,
+		Title:    title,
+		Year:     yearHint,
+		Season:   req.Season,
+		DoubanID: doubanID,
+	}
+	if reqMediaType != domain.MediaTypeUnknown {
+		res.Type = string(reqMediaType)
+	}
+	if parsed != nil {
+		if parsed.Title != "" {
+			res.Title = parsed.Title
+		}
+		res.EnTitle = parsed.ENName
+		if parsed.Year != "" {
+			res.Year = parsed.Year
+		}
+		if parsed.Type != "" && parsed.Type != domain.MediaTypeUnknown {
+			res.Type = string(parsed.Type)
+		}
+		if parsed.BeginSeason != nil {
+			res.Season = parsed.BeginSeason
+		}
+		res.Episode = parsed.BeginEpisode
+		res.EpisodeEnd = parsed.EndEpisode
+		res.Resolution = parsed.ResourcePix
+		res.VideoCodec = parsed.VideoEncode
+		res.AudioCodec = parsed.AudioEncode
+		res.ReleaseGroup = parsed.ResourceTeam
 	}
 	if mediaInfo != nil {
-		if mediaInfo.Title != "" && res.Title == "" {
+		if mediaInfo.Title != "" {
 			res.Title = mediaInfo.Title
 		}
-		if mediaInfo.Year != "" && res.Year == "" {
+		if mediaInfo.OriginalTitle != "" {
+			res.OriginalTitle = mediaInfo.OriginalTitle
+		}
+		if mediaInfo.EnTitle != "" && res.EnTitle == "" {
+			res.EnTitle = mediaInfo.EnTitle
+		}
+		if mediaInfo.Year != "" {
 			res.Year = mediaInfo.Year
 		}
 		if mediaInfo.TMDBID > 0 {
@@ -700,17 +836,151 @@ func (a *pluginMediaRecognizeAdapter) Recognize(ctx context.Context, req plugins
 		if mediaInfo.IMDBID != "" {
 			res.IMDBID = mediaInfo.IMDBID
 		}
-		if mediaInfo.Type != "" && res.Type == "" {
+		if mediaInfo.DoubanID != "" {
+			res.DoubanID = mediaInfo.DoubanID
+		}
+		if mediaInfo.Type != "" && mediaInfo.Type != domain.MediaTypeUnknown {
 			res.Type = string(mediaInfo.Type)
+		}
+		res.Poster = mediaInfo.PosterPath
+		res.Backdrop = mediaInfo.BackdropPath
+		res.Overview = mediaInfo.Overview
+		res.VoteAverage = mediaInfo.VoteAverage
+		res.Category = mediaInfo.Category
+		res.Genres = append([]string(nil), mediaInfo.Genres...)
+		res.GenreIDs = append([]int(nil), mediaInfo.GenreIDs...)
+		seasons, posSeasons := formatPluginSeasons(mediaInfo.Seasons)
+		res.Seasons = seasons
+		if mediaInfo.NumberOfSeasons > 0 {
+			res.NumberOfSeasons = mediaInfo.NumberOfSeasons
+		} else {
+			res.NumberOfSeasons = posSeasons
 		}
 	}
 	return res, nil
 }
 
-// ==================== 4. TMDB 元数据适配器（复用宿主代理与凭据，API Key 永不出宿主） ====================
+// ==================== 3b. 媒体库存在性查询适配器（Emby/Jellyfin 实时 + 本地快照 + 近期整理） ====================
+
+type pluginMediaPresenceAdapter struct {
+	db *db.DB
+	ms *mediaserver.Manager
+}
+
+func mergePluginSeasonEpisodes(dst, src map[int][]int) {
+	if dst == nil || len(src) == 0 {
+		return
+	}
+	for s, eps := range src {
+		if len(eps) == 0 {
+			continue
+		}
+		set := make(map[int]struct{}, len(dst[s])+len(eps))
+		for _, e := range dst[s] {
+			if e > 0 {
+				set[e] = struct{}{}
+			}
+		}
+		for _, e := range eps {
+			if e > 0 {
+				set[e] = struct{}{}
+			}
+		}
+		merged := make([]int, 0, len(set))
+		for e := range set {
+			merged = append(merged, e)
+		}
+		sort.Ints(merged)
+		dst[s] = merged
+	}
+}
+
+func (a *pluginMediaPresenceAdapter) CheckMediaExists(ctx context.Context, req pluginsdk.MediaExistsRequest) (*pluginsdk.MediaExistsResponse, error) {
+	out := &pluginsdk.MediaExistsResponse{
+		SeasonEpisodes: make(map[int][]int),
+	}
+	mtype := domain.NormalizeMediaType(req.Type)
+	if mtype == domain.MediaTypeUnknown {
+		mtype = domain.MediaTypeMovie
+	}
+	title := strings.TrimSpace(req.Title)
+	year := strings.TrimSpace(req.Year)
+	imdbID := strings.TrimSpace(req.IMDBID)
+
+	liveQueried := false
+	if a.ms != nil {
+		live := a.ms.FindMediaPresence(ctx, mtype, req.TMDBID, imdbID, title, year)
+		if live.QueriedAny {
+			liveQueried = true
+			out.QueriedLive = true
+			if live.MovieExists {
+				out.MovieExists = true
+			}
+			mergePluginSeasonEpisodes(out.SeasonEpisodes, live.SeasonEpisodes)
+		}
+	}
+
+	if !liveQueried && a.db != nil {
+		if dbPres, err := a.db.QueryMediaServerPresence(ctx, mtype, req.TMDBID, imdbID, title, year); err == nil {
+			if dbPres.MovieExists {
+				out.MovieExists = true
+			}
+			mergePluginSeasonEpisodes(out.SeasonEpisodes, dbPres.SeasonEpisodes)
+		}
+	}
+
+	if a.db != nil && req.TMDBID > 0 {
+		window := 48 * time.Hour
+		if liveQueried {
+			window = 2 * time.Hour
+		}
+		if tfPres, err := a.db.QueryRecentTransferPresence(ctx, mtype, req.TMDBID, time.Now().Add(-window)); err == nil {
+			if tfPres.MovieExists {
+				out.MovieExists = true
+			}
+			mergePluginSeasonEpisodes(out.SeasonEpisodes, tfPres.SeasonEpisodes)
+		}
+	}
+	return out, nil
+}
+
+// ==================== 4. TMDB / 豆瓣元数据与 RSS 代理抓取适配器（凭据永不出宿主） ====================
 
 type pluginMetadataAdapter struct {
-	tmdb *metadata.TMDBClient
+	tmdb        *metadata.TMDBClient
+	douban      *metadata.DoubanClient
+	db          *db.DB
+	httpClient  *http.Client
+	transportMu sync.Mutex
+	transports  map[string]*http.Transport
+}
+
+func buildTMDBMetadataResponse(mtype domain.MediaType, m domain.MediaInfo) *pluginsdk.TMDBMetadataResponse {
+	seasons, posSeasons := formatPluginSeasons(m.Seasons)
+	numSeasons := m.NumberOfSeasons
+	if numSeasons <= 0 {
+		numSeasons = posSeasons
+	}
+	normType := "movie"
+	if mtype == domain.MediaTypeTV || m.Type == domain.MediaTypeTV {
+		normType = "tv"
+	}
+	return &pluginsdk.TMDBMetadataResponse{
+		MediaType:       normType,
+		TMDBID:          m.TMDBID,
+		Title:           m.Title,
+		OriginalTitle:   m.OriginalTitle,
+		Year:            m.Year,
+		Overview:        m.Overview,
+		PosterPath:      m.PosterPath,
+		BackdropPath:    m.BackdropPath,
+		VoteAverage:     m.VoteAverage,
+		IMDBID:          m.IMDBID,
+		Genres:          append([]string(nil), m.Genres...),
+		GenreIDs:        append([]int(nil), m.GenreIDs...),
+		NumberOfSeasons: numSeasons,
+		Seasons:         seasons,
+	}
 }
 
 func (a *pluginMetadataAdapter) GetTMDB(ctx context.Context, mediaType string, tmdbID int, _ string) (*pluginsdk.TMDBMetadataResponse, error) {
@@ -728,39 +998,556 @@ func (a *pluginMetadataAdapter) GetTMDB(ctx context.Context, mediaType string, t
 	if detail == nil {
 		return nil, fmt.Errorf("未找到 TMDB %s/%d", mediaType, tmdbID)
 	}
-	m := detail.Media
-	var seasons []map[string]any
-	if len(m.Seasons) > 0 {
-		keys := make([]int, 0, len(m.Seasons))
-		for k := range m.Seasons {
-			keys = append(keys, k)
+	return buildTMDBMetadataResponse(mtype, detail.Media), nil
+}
+
+func (a *pluginMetadataAdapter) MatchTMDB(ctx context.Context, req pluginsdk.TMDBMatchRequest) (*pluginsdk.TMDBMetadataResponse, error) {
+	if a.tmdb == nil {
+		return nil, errors.New("TMDB 元数据客户端未初始化")
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		return nil, errors.New("匹配名称不能为空")
+	}
+	mtype := domain.NormalizeMediaType(req.MediaType)
+	year := strings.TrimSpace(req.Year)
+	isLaterTVSeason := mtype == domain.MediaTypeTV && req.Season != nil && *req.Season > 1
+
+	searchYear := year
+	if isLaterTVSeason {
+		// 续季剧集的豆瓣年份是当前季播出年份，而 TMDB 仅记录首季 first_air_date_year
+		searchYear = ""
+	}
+	items, err := a.tmdb.Search(ctx, name, mtype, searchYear, 1)
+	if (err != nil || len(items) == 0) && searchYear != "" {
+		// 豆瓣与 TMDB 上映年份偶有 ±1 年偏差，带年份无命中时降级不带年份再试
+		items, err = a.tmdb.Search(ctx, name, mtype, "", 1)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(items) == 0 {
+		return nil, nil
+	}
+
+	pickBest := func(cands []metadata.DiscoverItem) *metadata.DiscoverItem {
+		wantName := strings.ToLower(strings.TrimSpace(name))
+		wantYear, _ := strconv.Atoi(year)
+		bestIdx := -1
+		bestScore := math.MinInt
+		for i := range cands {
+			it := cands[i]
+			if it.TMDBID <= 0 {
+				continue
+			}
+			// 严格遵守调用方指定的 MediaType，绝不跨类型误配
+			if mtype != domain.MediaTypeUnknown && it.Type != domain.MediaTypeUnknown && it.Type != mtype {
+				continue
+			}
+			candType := it.Type
+			if candType == domain.MediaTypeUnknown {
+				candType = mtype
+			}
+			score := 1
+			if strings.EqualFold(strings.TrimSpace(it.Title), wantName) ||
+				strings.EqualFold(strings.TrimSpace(it.OriginalTitle), wantName) ||
+				strings.EqualFold(strings.TrimSpace(it.EnTitle), wantName) {
+				score += 10
+			}
+			if wantYear > 0 && it.Year != "" {
+				if iy, yerr := strconv.Atoi(strings.TrimSpace(it.Year)); yerr == nil {
+					if isLaterTVSeason {
+						// 续季首播年份理应早于或等于当前季，仅惩罚明显晚于当前季的候选
+						if iy > wantYear+1 {
+							score -= 5
+						} else if iy <= wantYear {
+							score += 2
+						}
+					} else {
+						diff := iy - wantYear
+						if diff < 0 {
+							diff = -diff
+						}
+						// 电影明确指定年份时限制最大误差 <= 3 年，避免新片误配同名老片
+						if candType == domain.MediaTypeMovie && diff > 3 {
+							continue
+						}
+						if diff == 0 {
+							score += 8
+						} else if diff == 1 {
+							score += 4
+						} else if diff > 2 {
+							score -= 5
+						}
+					}
+				}
+			}
+			if score > bestScore {
+				bestScore = score
+				bestIdx = i
+			}
 		}
-		sort.Ints(keys)
-		seasons = make([]map[string]any, 0, len(keys))
-		for _, k := range keys {
-			seasons = append(seasons, map[string]any{
-				"season_number": k,
-				"episodes":      m.Seasons[k],
-			})
+		if bestIdx < 0 {
+			return nil
 		}
+		return &cands[bestIdx]
+	}
+
+	best := pickBest(items)
+	if best == nil || best.TMDBID <= 0 {
+		return nil, nil
+	}
+	resolvedType := best.Type
+	if resolvedType == domain.MediaTypeUnknown {
+		resolvedType = mtype
+	}
+	if resolvedType == domain.MediaTypeUnknown {
+		resolvedType = domain.MediaTypeMovie
 	}
 	normType := "movie"
-	if mtype == domain.MediaTypeTV {
+	if resolvedType == domain.MediaTypeTV {
 		normType = "tv"
+	}
+	if detail, derr := a.GetTMDB(ctx, normType, best.TMDBID, ""); derr == nil && detail != nil {
+		return detail, nil
 	}
 	return &pluginsdk.TMDBMetadataResponse{
 		MediaType:     normType,
-		TMDBID:        m.TMDBID,
-		Title:         m.Title,
-		OriginalTitle: m.OriginalTitle,
-		Year:          m.Year,
-		Overview:      m.Overview,
-		PosterPath:    m.PosterPath,
-		BackdropPath:  m.BackdropPath,
-		VoteAverage:   m.VoteAverage,
-		IMDBID:        m.IMDBID,
-		Genres:        append([]string(nil), m.Genres...),
-		Seasons:       seasons,
+		TMDBID:        best.TMDBID,
+		Title:         best.Title,
+		OriginalTitle: best.OriginalTitle,
+		Year:          best.Year,
+		Overview:      best.Overview,
+		PosterPath:    best.PosterPath,
+		BackdropPath:  best.BackdropPath,
+		VoteAverage:   best.VoteAverage,
+		IMDBID:        best.IMDBID,
+		Genres:        append([]string(nil), best.Genres...),
+		GenreIDs:      append([]int(nil), best.GenreIDs...),
+	}, nil
+}
+
+func isDoubanRateLimitErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, metadata.ErrDoubanRateLimited) {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "subject_ip_rate_limit") ||
+		strings.Contains(low, "rate_limit") ||
+		strings.Contains(low, "http 403") ||
+		strings.Contains(low, "http 429") ||
+		strings.Contains(low, "1309")
+}
+
+func (a *pluginMetadataAdapter) GetDouban(ctx context.Context, doubanID string, mediaType string) (*pluginsdk.DoubanMetadataResponse, error) {
+	if a.douban == nil {
+		return nil, errors.New("豆瓣元数据客户端未初始化")
+	}
+	id := metadata.ExtractDoubanID(doubanID)
+	if id == "" {
+		return nil, errors.New("无效的豆瓣条目 ID")
+	}
+	info, err := a.douban.GetSubject(ctx, id)
+	if err != nil {
+		if isDoubanRateLimitErr(err) {
+			return &pluginsdk.DoubanMetadataResponse{
+				DoubanID:    id,
+				RateLimited: true,
+				Error:       err.Error(),
+			}, nil
+		}
+		return &pluginsdk.DoubanMetadataResponse{
+			DoubanID: id,
+			Error:    err.Error(),
+		}, nil
+	}
+	if info == nil {
+		return &pluginsdk.DoubanMetadataResponse{DoubanID: id}, nil
+	}
+	mt := ""
+	switch info.Type {
+	case domain.MediaTypeTV:
+		mt = "tv"
+	case domain.MediaTypeMovie:
+		mt = "movie"
+	default:
+		switch domain.NormalizeMediaType(mediaType) {
+		case domain.MediaTypeTV:
+			mt = "tv"
+		case domain.MediaTypeMovie:
+			mt = "movie"
+		}
+	}
+	return &pluginsdk.DoubanMetadataResponse{
+		DoubanID:      id,
+		Title:         info.Title,
+		OriginalTitle: info.OriginalTitle,
+		Year:          info.Year,
+		MediaType:     mt,
+		PosterPath:    info.PosterPath,
+		Overview:      info.Overview,
+		VoteAverage:   info.VoteAverage,
+		IMDBID:        info.IMDBID,
+		Genres:        append([]string(nil), info.Genres...),
+	}, nil
+}
+
+// resolveProxySettingsFromDB 读取代理与 NO_PROXY 配置；当 Env:PROXY_HOST 存在且为空时显式停用代理，不再回落旧键。
+func (a *pluginMetadataAdapter) resolveProxySettingsFromDB(ctx context.Context) (proxyURL *url.URL, noProxy string, explicitEmpty bool) {
+	if a.db == nil {
+		return nil, strings.TrimSpace(firstNonEmptyStr(os.Getenv("NO_PROXY"), os.Getenv("no_proxy"))), false
+	}
+	readKey := func(primary, fallback string) (val string, present bool) {
+		if raw, ok, err := a.db.GetConfig(ctx, primary); err == nil && ok {
+			if raw == nil {
+				return "", true
+			}
+			s := strings.TrimSpace(fmt.Sprint(raw))
+			if s == "<nil>" {
+				s = ""
+			}
+			return s, true
+		}
+		if fallback != "" {
+			if raw, ok, err := a.db.GetConfig(ctx, fallback); err == nil && ok {
+				if raw == nil {
+					return "", true
+				}
+				s := strings.TrimSpace(fmt.Sprint(raw))
+				if s == "<nil>" {
+					s = ""
+				}
+				return s, true
+			}
+		}
+		return "", false
+	}
+
+	rawNoProxy, _ := readKey("Env:NO_PROXY", "NO_PROXY")
+	envNoProxy := strings.TrimSpace(firstNonEmptyStr(os.Getenv("NO_PROXY"), os.Getenv("no_proxy")))
+	switch {
+	case rawNoProxy != "" && envNoProxy != "":
+		noProxy = rawNoProxy + "," + envNoProxy
+	case rawNoProxy != "":
+		noProxy = rawNoProxy
+	default:
+		noProxy = envNoProxy
+	}
+
+	rawProxy, present := readKey("Env:PROXY_HOST", "PROXY_HOST")
+	if present && rawProxy == "" {
+		return nil, noProxy, true
+	}
+	if rawProxy == "" {
+		return nil, noProxy, false
+	}
+	if !strings.Contains(rawProxy, "://") {
+		rawProxy = "http://" + rawProxy
+	}
+	u, err := url.Parse(rawProxy)
+	if err != nil || u.Host == "" {
+		return nil, noProxy, false
+	}
+	return u, noProxy, false
+}
+
+func firstNonEmptyStr(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func validateRSSURLBase(u *url.URL) error {
+	if u == nil {
+		return errors.New("仅支持有效的 http/https RSS 地址")
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("%w: 仅支持 http/https 协议", notify.ErrSSRFBlocked)
+	}
+	if u.User != nil {
+		return fmt.Errorf("%w: 禁止 URL 内嵌用户名/密码凭据", notify.ErrSSRFBlocked)
+	}
+	host := strings.TrimSpace(u.Hostname())
+	if host == "" {
+		return fmt.Errorf("%w: 缺少主机名", notify.ErrSSRFBlocked)
+	}
+	lowHost := strings.ToLower(strings.TrimSuffix(host, "."))
+	if strings.HasSuffix(lowHost, ".internal") || lowHost == "metadata.goog" || lowHost == "metadata.google.internal" {
+		return fmt.Errorf("%w: 禁止访问内网或云元数据域名 %q", notify.ErrSSRFBlocked, host)
+	}
+	if ip := net.ParseIP(host); ip != nil && (ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()) {
+		return fmt.Errorf("%w: 禁止访问链路本地或未指定地址 %s", notify.ErrSSRFBlocked, ip.String())
+	}
+	return nil
+}
+
+func isBlockedRSSIP(ctx context.Context, ip net.IP) bool {
+	if !notify.IsRestrictedIP(ip) {
+		return false
+	}
+	// 复用 notify 的 IMAGE_PROXY_ALLOWED_PRIVATE_RANGES 白名单校验（零网络 IO）
+	return notify.ValidateExternalURL(ctx, "http://"+net.JoinHostPort(ip.String(), "80"), false) != nil
+}
+
+func canonicalProxyHostPort(u *url.URL) string {
+	if u == nil || u.Host == "" {
+		return ""
+	}
+	if _, _, err := net.SplitHostPort(u.Host); err == nil {
+		return u.Host
+	}
+	port := "80"
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		port = "443"
+	case "socks5", "socks5h", "socks4":
+		port = "1080"
+	}
+	return net.JoinHostPort(u.Hostname(), port)
+}
+
+func (a *pluginMetadataAdapter) getOrCreateRSSTransport(useProxy bool, proxyURL *url.URL, noProxy string, explicitEmpty bool) *http.Transport {
+	key := "direct"
+	if useProxy {
+		if proxyURL != nil {
+			key = "proxy:" + proxyURL.String() + "|np:" + noProxy
+		} else if !explicitEmpty {
+			key = "env|np:" + noProxy
+		}
+	}
+
+	a.transportMu.Lock()
+	defer a.transportMu.Unlock()
+	if a.transports == nil {
+		a.transports = make(map[string]*http.Transport)
+	}
+	if tr, ok := a.transports[key]; ok && tr != nil {
+		return tr
+	}
+	if len(a.transports) >= 8 {
+		for k, old := range a.transports {
+			old.CloseIdleConnections()
+			delete(a.transports, k)
+		}
+	}
+
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	allowedProxyAddrs := make(map[string]struct{})
+	var proxyFn func(*http.Request) (*url.URL, error)
+
+	if useProxy {
+		if proxyURL != nil {
+			if hp := canonicalProxyHostPort(proxyURL); hp != "" {
+				allowedProxyAddrs[strings.ToLower(hp)] = struct{}{}
+			}
+			cfg := &httpproxy.Config{
+				HTTPProxy:  proxyURL.String(),
+				HTTPSProxy: proxyURL.String(),
+				NoProxy:    noProxy,
+			}
+			pf := cfg.ProxyFunc()
+			proxyFn = func(r *http.Request) (*url.URL, error) {
+				if r == nil || r.URL == nil {
+					return nil, nil
+				}
+				h := strings.ToLower(strings.Trim(r.URL.Hostname(), "[]"))
+				if h == "localhost" || h == "127.0.0.1" || h == "::1" {
+					return nil, nil
+				}
+				return pf(r.URL)
+			}
+		} else if !explicitEmpty {
+			envCfg := httpproxy.FromEnvironment()
+			for _, raw := range []string{envCfg.HTTPProxy, envCfg.HTTPSProxy} {
+				if strings.TrimSpace(raw) == "" {
+					continue
+				}
+				if !strings.Contains(raw, "://") {
+					raw = "http://" + raw
+				}
+				if pu, err := url.Parse(raw); err == nil {
+					if hp := canonicalProxyHostPort(pu); hp != "" {
+						allowedProxyAddrs[strings.ToLower(hp)] = struct{}{}
+					}
+				}
+			}
+			proxyFn = http.ProxyFromEnvironment
+		}
+	}
+
+	tr := &http.Transport{
+		Proxy:               proxyFn,
+		MaxIdleConns:        16,
+		MaxIdleConnsPerHost: 8,
+		IdleConnTimeout:     60 * time.Second,
+		TLSHandshakeTimeout: 15 * time.Second,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if _, ok := allowedProxyAddrs[strings.ToLower(addr)]; ok {
+				return dialer.DialContext(ctx, network, addr)
+			}
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			if ip := net.ParseIP(host); ip != nil {
+				if isBlockedRSSIP(ctx, ip) {
+					return nil, fmt.Errorf("%w: 拒绝连接受限 IP %s", notify.ErrSSRFBlocked, ip.String())
+				}
+				return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			}
+			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if err != nil {
+				return nil, err
+			}
+			var safeIP net.IP
+			for _, item := range ips {
+				if isBlockedRSSIP(ctx, item.IP) {
+					return nil, fmt.Errorf("%w: 域名解析包含受限地址", notify.ErrSSRFBlocked)
+				}
+				if safeIP == nil {
+					safeIP = item.IP
+				}
+			}
+			if safeIP == nil {
+				return nil, fmt.Errorf("%w: 无可用公网 IP", notify.ErrSSRFBlocked)
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(safeIP.String(), port))
+		},
+	}
+	a.transports[key] = tr
+	return tr
+}
+
+func sanitizeFetchRSSError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, notify.ErrSSRFBlocked) {
+		return err
+	}
+	if errors.Is(err, context.Canceled) {
+		return context.Canceled
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return errors.New("RSS 请求超时")
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return errors.New("RSS 请求超时")
+	}
+	raw := err.Error()
+	low := strings.ToLower(raw)
+	if strings.Contains(low, "proxyconnect") || strings.Contains(low, "proxy") {
+		return errors.New("通过代理连接 RSS 源失败")
+	}
+	if strings.Contains(raw, "重定向次数过多") {
+		return errors.New("RSS 重定向次数过多")
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) && ue.Err != nil {
+		inner := ue.Err.Error()
+		if strings.Contains(inner, "://") || strings.Contains(inner, "@") {
+			return errors.New("RSS 网络请求失败")
+		}
+		return fmt.Errorf("RSS 请求失败: %s", inner)
+	}
+	if strings.Contains(raw, "://") || strings.Contains(raw, "@") {
+		return errors.New("RSS 网络请求失败")
+	}
+	return fmt.Errorf("RSS 请求失败: %s", raw)
+}
+
+func (a *pluginMetadataAdapter) FetchRSS(ctx context.Context, req pluginsdk.RSSFetchRequest) (*pluginsdk.RSSFetchResponse, error) {
+	rawURL := strings.TrimSpace(req.URL)
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, errors.New("仅支持有效的 http/https RSS 地址")
+	}
+	if err := validateRSSURLBase(parsed); err != nil {
+		return nil, err
+	}
+	if a.httpClient == nil {
+		if err := notify.ValidateExternalURL(ctx, rawURL, false); err != nil {
+			return nil, err
+		}
+	}
+
+	timeoutSec := req.TimeoutSec
+	if timeoutSec <= 0 {
+		timeoutSec = 60
+	}
+	if timeoutSec > 240 {
+		timeoutSec = 240
+	}
+
+	var cli *http.Client
+	if a.httpClient != nil {
+		c := *a.httpClient
+		c.Timeout = time.Duration(timeoutSec) * time.Second
+		origCheck := a.httpClient.CheckRedirect
+		c.CheckRedirect = func(r *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("重定向次数过多")
+			}
+			if err := validateRSSURLBase(r.URL); err != nil {
+				return err
+			}
+			if origCheck != nil {
+				return origCheck(r, via)
+			}
+			return nil
+		}
+		cli = &c
+	} else {
+		var proxyURL *url.URL
+		var noProxy string
+		var explicitEmpty bool
+		if req.UseProxy {
+			proxyURL, noProxy, explicitEmpty = a.resolveProxySettingsFromDB(ctx)
+		}
+		tr := a.getOrCreateRSSTransport(req.UseProxy, proxyURL, noProxy, explicitEmpty)
+		cli = &http.Client{
+			Transport: tr,
+			Timeout:   time.Duration(timeoutSec) * time.Second,
+			CheckRedirect: func(r *http.Request, via []*http.Request) error {
+				if len(via) >= 5 {
+					return errors.New("重定向次数过多")
+				}
+				if err := validateRSSURLBase(r.URL); err != nil {
+					return err
+				}
+				return notify.ValidateExternalURL(r.Context(), r.URL.String(), false)
+			},
+		}
+	}
+
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, sanitizeFetchRSSError(err)
+	}
+	httpReq.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/126.0 Safari/537.36")
+	httpReq.Header.Set("Accept", "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8")
+
+	resp, err := cli.Do(httpReq)
+	if err != nil {
+		return nil, sanitizeFetchRSSError(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return nil, sanitizeFetchRSSError(err)
+	}
+	return &pluginsdk.RSSFetchResponse{
+		StatusCode:  resp.StatusCode,
+		ContentType: resp.Header.Get("Content-Type"),
+		Body:        string(body),
 	}, nil
 }
 

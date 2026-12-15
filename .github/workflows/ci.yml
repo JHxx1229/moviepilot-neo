@@ -51,6 +51,7 @@ jobs:
           pnpm build
           cd ../plugins/embyusermanager/ui && npm run build
           cd ../../seedcleaner/ui && npm run build
+          cd ../../doubanrankplus/ui && npm run build
 
       - name: Run SDK & Go Tests (-race)
         run: |

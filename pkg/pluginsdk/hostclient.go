@@ -25,6 +25,7 @@ var ErrForbidden = errors.New("宿主拒绝访问：插件未声明所需权限�
 type HostClient struct {
 	socketPath string
 	token      string
+	transport  *http.Transport
 	httpClient *http.Client
 }
 
@@ -42,6 +43,7 @@ func NewHostClient(socketPath, token string) *HostClient {
 	return &HostClient{
 		socketPath: socketPath,
 		token:      token,
+		transport:  transport,
 		httpClient: &http.Client{
 			Transport: transport,
 			Timeout:   35 * time.Second,
@@ -54,8 +56,15 @@ func (c *HostClient) doJSON(ctx context.Context, method, path string, reqBody an
 }
 
 func (c *HostClient) doJSONWithHeaders(ctx context.Context, method, path string, headers map[string]string, reqBody any, respOut any) error {
+	return c.doJSONWithClient(ctx, c.httpClient, method, path, headers, reqBody, respOut)
+}
+
+func (c *HostClient) doJSONWithClient(ctx context.Context, cli *http.Client, method, path string, headers map[string]string, reqBody any, respOut any) error {
 	if c == nil || c.socketPath == "" {
 		return errors.New("宿主客户端未初始化")
+	}
+	if cli == nil {
+		cli = c.httpClient
 	}
 	var bodyReader io.Reader
 	if reqBody != nil {
@@ -79,7 +88,7 @@ func (c *HostClient) doJSONWithHeaders(ctx context.Context, method, path string,
 			req.Header.Set(k, v)
 		}
 	}
-	resp, err := c.httpClient.Do(req)
+	resp, err := cli.Do(req)
 	if err != nil {
 		return fmt.Errorf("调用宿主 %s %s 失败: %w", method, path, err)
 	}
@@ -590,6 +599,60 @@ func (c *HostClient) ListSites(ctx context.Context) ([]SiteSummary, error) {
 		return nil, err
 	}
 	return out.Sites, nil
+}
+
+// CheckMediaExists 查询媒体库（Emby/Jellyfin/本地快照/近期整理）是否已存在指定影片或各季集数。
+func (c *HostClient) CheckMediaExists(ctx context.Context, req MediaExistsRequest) (*MediaExistsResponse, error) {
+	var out MediaExistsResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/host/v1/media/exists", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// GetDoubanMetadata 通过宿主 DoubanClient（复用代理与缓存）查询豆瓣条目详情。
+func (c *HostClient) GetDoubanMetadata(ctx context.Context, doubanID string, mediaType string) (*DoubanMetadataResponse, error) {
+	path := fmt.Sprintf("/host/v1/metadata/douban/%s", url.PathEscape(strings.TrimSpace(doubanID)))
+	if strings.TrimSpace(mediaType) != "" {
+		path += "?type=" + url.QueryEscape(strings.TrimSpace(mediaType))
+	}
+	var out DoubanMetadataResponse
+	if err := c.doJSON(ctx, http.MethodGet, path, nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// MatchTMDBMetadata 按名称、年份、类型与季数复用宿主 TMDB 凭据与缓存匹配最佳 TMDB 条目详情。
+func (c *HostClient) MatchTMDBMetadata(ctx context.Context, req TMDBMatchRequest) (*TMDBMetadataResponse, error) {
+	var out TMDBMetadataResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/host/v1/metadata/tmdb/match", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// FetchRSSFeed 通过宿主网络客户端（可选复用系统 PROXY_HOST，凭据永不出宿主）抓取 RSS XML 内容。
+func (c *HostClient) FetchRSSFeed(ctx context.Context, req RSSFetchRequest) (*RSSFetchResponse, error) {
+	timeoutSec := req.TimeoutSec
+	if timeoutSec <= 0 {
+		timeoutSec = 60
+	}
+	if timeoutSec > 240 {
+		timeoutSec = 240
+	}
+	cli := c.httpClient
+	if c != nil && c.transport != nil {
+		cli = &http.Client{
+			Transport: c.transport,
+			Timeout:   time.Duration(timeoutSec+10) * time.Second,
+		}
+	}
+	var out RSSFetchResponse
+	if err := c.doJSONWithClient(ctx, cli, http.MethodPost, "/host/v1/metadata/rss-fetch", nil, req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
 }
 
 // CallPlugin 发起跨插件 RPC 调用（需声明并获授权 plugin:call:<target>，且目标插件 exports 导出该动作）。

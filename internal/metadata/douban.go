@@ -116,6 +116,22 @@ func ExtractDoubanID(raw string) string {
 	return ""
 }
 
+// ErrDoubanRateLimited 表示触发了豆瓣 IP 速率限制或风控拦截（如 subject_ip_rate_limit / 1309 / 403 / 429）。
+var ErrDoubanRateLimited = errors.New("豆瓣触发 IP 速率限制 (subject_ip_rate_limit)")
+
+func looksLikeDoubanRateLimitBody(body []byte) bool {
+	if len(body) == 0 {
+		return false
+	}
+	low := strings.ToLower(string(body))
+	return strings.Contains(low, "subject_ip_rate_limit") ||
+		strings.Contains(low, `"code":1309`) ||
+		strings.Contains(low, `"code": 1309`) ||
+		strings.Contains(low, "检测到有异常请求") ||
+		strings.Contains(low, "sec.douban.com") ||
+		strings.Contains(low, "misc/sorry")
+}
+
 func (c *DoubanClient) doGet(ctx context.Context, targetURL string, accept string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
@@ -142,6 +158,9 @@ func (c *DoubanClient) doGet(ctx context.Context, targetURL string, accept strin
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
 		return nil, errors.New("豆瓣读取响应失败")
+	}
+	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests || looksLikeDoubanRateLimitBody(body) {
+		return nil, fmt.Errorf("%w: HTTP %d", ErrDoubanRateLimited, resp.StatusCode)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("豆瓣请求失败: HTTP %d", resp.StatusCode)
@@ -217,8 +236,14 @@ func (c *DoubanClient) GetSubjectWithOptions(ctx context.Context, idOrURL string
 			c.subjectCache.set(subjectID, webInfo, doubanSubjectCacheTTL)
 			return webInfo, nil
 		}
+		if rexxarErr != nil && webErr != nil {
+			return nil, fmt.Errorf("豆瓣双通道均失败 (rexxar: %w; web: %w)", rexxarErr, webErr)
+		}
 		if rexxarErr != nil {
-			return nil, fmt.Errorf("豆瓣双通道均失败 (rexxar: %v; web: %v)", rexxarErr, webErr)
+			return nil, fmt.Errorf("豆瓣 Rexxar 失败: %w", rexxarErr)
+		}
+		if webErr != nil {
+			return nil, fmt.Errorf("豆瓣 Web 兜底失败: %w", webErr)
 		}
 		return nil, errors.New("豆瓣未返回可用条目详情")
 	})
@@ -382,7 +407,20 @@ func (c *DoubanClient) fetchWebSubjectFallback(ctx context.Context, subjectID st
 
 	if m := reHTMLTitle.FindStringSubmatch(htmlStr); len(m) >= 2 {
 		title := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(m[1]), "(豆瓣)"))
+		lowTitle := strings.ToLower(title)
 		if title != "" {
+			if strings.Contains(lowTitle, "禁止访问") ||
+				strings.Contains(lowTitle, "异常请求") ||
+				strings.Contains(lowTitle, "登录豆瓣") ||
+				strings.Contains(lowTitle, "安全验证") ||
+				strings.Contains(lowTitle, "captcha") ||
+				strings.Contains(lowTitle, "forbidden") ||
+				strings.Contains(lowTitle, "403") {
+				return nil, fmt.Errorf("%w: Web 返回拦截页 (%s)", ErrDoubanRateLimited, title)
+			}
+			if strings.Contains(lowTitle, "页面不存在") || strings.Contains(lowTitle, "404") || strings.Contains(lowTitle, "not found") {
+				return nil, fmt.Errorf("豆瓣条目不存在 (%s)", title)
+			}
 			return &domain.MediaInfo{
 				Source:   SourceDouban,
 				Type:     domain.MediaTypeUnknown,

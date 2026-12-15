@@ -133,6 +133,26 @@ type MetadataGateway interface {
 	GetTMDB(ctx context.Context, mediaType string, tmdbID int, language string) (*pluginsdk.TMDBMetadataResponse, error)
 }
 
+// DoubanMetadataGateway 可选元数据扩展接口：复用宿主 DoubanClient 查询豆瓣条目详情与限流状态。
+type DoubanMetadataGateway interface {
+	GetDouban(ctx context.Context, doubanID string, mediaType string) (*pluginsdk.DoubanMetadataResponse, error)
+}
+
+// TMDBMatchGateway 可选元数据扩展接口：按标题/年份/类型/季数匹配最佳 TMDB 条目详情。
+type TMDBMatchGateway interface {
+	MatchTMDB(ctx context.Context, req pluginsdk.TMDBMatchRequest) (*pluginsdk.TMDBMetadataResponse, error)
+}
+
+// RSSFetchGateway 可选元数据扩展接口：通过宿主 HTTP 客户端（可选复用系统 PROXY_HOST）抓取 RSS XML。
+type RSSFetchGateway interface {
+	FetchRSS(ctx context.Context, req pluginsdk.RSSFetchRequest) (*pluginsdk.RSSFetchResponse, error)
+}
+
+// MediaPresenceGateway 封装媒体库存在性查询（组合实时 Emby/Jellyfin + 本地快照 + 近期整理缓冲）。
+type MediaPresenceGateway interface {
+	CheckMediaExists(ctx context.Context, req pluginsdk.MediaExistsRequest) (*pluginsdk.MediaExistsResponse, error)
+}
+
 // TransferHistoryGateway 为插件提供按 id 递增游标分页的整理历史查询（用于事件丢失补偿）。
 type TransferHistoryGateway interface {
 	ListTransferHistorySince(ctx context.Context, sinceID int64, limit int) ([]pluginsdk.TransferHistoryEntry, bool, error)
@@ -278,6 +298,7 @@ type Capabilities struct {
 	Directories        DirectoryGateway
 	Storage            StorageGateway
 	MediaRecognize     MediaRecognizeGateway
+	MediaPresence      MediaPresenceGateway
 	Metadata           MetadataGateway
 	Sites              SiteGateway
 	WorkflowRefs       WorkflowRefFinder

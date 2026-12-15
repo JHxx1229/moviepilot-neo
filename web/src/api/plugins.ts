@@ -173,7 +173,7 @@ export interface PluginInstallRequest {
   upload_token?: string
 }
 
-const OFFICIAL_BUILTIN_IDS = new Set(['SeedCleaner', 'EmbyUserManager'])
+const OFFICIAL_BUILTIN_IDS = new Set(['SeedCleaner', 'EmbyUserManager', 'DoubanRankPlus'])
 
 // 100% 对齐 pkg/pluginsdk/manifest.go knownStaticPermRisks
 const BUILTIN_PERMISSION_CATALOG: Record<

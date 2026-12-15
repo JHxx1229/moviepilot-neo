@@ -6,14 +6,17 @@ WORKDIR /src/web
 COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml ./
 RUN corepack enable && corepack prepare pnpm@10.28.2 --activate && pnpm install --frozen-lockfile
 COPY web/ ./
+# 先拷贝内置官方插件 UI 源码再执行主站 pnpm build，确保 Tailwind @source "../../../plugins" 完整扫描全部插件样式类
+COPY plugins/embyusermanager/ui /src/plugins/embyusermanager/ui
+COPY plugins/seedcleaner/ui /src/plugins/seedcleaner/ui
+COPY plugins/doubanrankplus/ui /src/plugins/doubanrankplus/ui
 RUN pnpm build
 
-# 复用 web/node_modules/vite 构建官方内置插件 ESM（EmbyUserManager / SeedCleaner）
+# 复用 web/node_modules/vite 构建官方内置插件 ESM（EmbyUserManager / SeedCleaner / DoubanRankPlus）
 WORKDIR /src
-COPY plugins/embyusermanager/ui ./plugins/embyusermanager/ui
-COPY plugins/seedcleaner/ui ./plugins/seedcleaner/ui
 RUN cd /src/plugins/embyusermanager/ui && npm run build \
- && cd /src/plugins/seedcleaner/ui && npm run build
+ && cd /src/plugins/seedcleaner/ui && npm run build \
+ && cd /src/plugins/doubanrankplus/ui && npm run build
 
 # ==================== Stage 2: 纯 Go 无 CGO 单静态二进制构建 ====================
 FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS go-builder
@@ -27,6 +30,7 @@ COPY . .
 COPY --from=web-builder /src/web/dist ./web/dist
 COPY --from=web-builder /src/plugins/embyusermanager/ui/dist ./plugins/embyusermanager/ui/dist
 COPY --from=web-builder /src/plugins/seedcleaner/ui/dist ./plugins/seedcleaner/ui/dist
+COPY --from=web-builder /src/plugins/doubanrankplus/ui/dist ./plugins/doubanrankplus/ui/dist
 
 ARG VERSION=v2.0.0-go
 ARG BUILD_SHA=docker
@@ -34,7 +38,7 @@ ARG BUILD_TIME=unknown
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath \
     -ldflags="-s -w -X 'github.com/4Nest/moviepilot-neo-go/internal/config.AppVersion=${VERSION}' -X 'github.com/4Nest/moviepilot-neo-go/internal/config.BuildSHA=${BUILD_SHA}' -X 'github.com/4Nest/moviepilot-neo-go/internal/config.BuildTime=${BUILD_TIME}'" \
     -o /out/mp-neo ./cmd/mp-neo \
-    && mkdir -p /out/plugins-builtin/EmbyUserManager /out/plugins-builtin/SeedCleaner \
+    && mkdir -p /out/plugins-builtin/EmbyUserManager /out/plugins-builtin/SeedCleaner /out/plugins-builtin/DoubanRankPlus \
     && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/plugins-builtin/EmbyUserManager/embyusermanager ./plugins/embyusermanager \
     && cp plugins/embyusermanager/manifest.yaml /out/plugins-builtin/EmbyUserManager/ \
     && mkdir -p /out/plugins-builtin/EmbyUserManager/ui && cp -R plugins/embyusermanager/ui/dist /out/plugins-builtin/EmbyUserManager/ui/ \
@@ -42,7 +46,11 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath \
     && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/plugins-builtin/SeedCleaner/seedcleaner ./plugins/seedcleaner \
     && cp plugins/seedcleaner/manifest.yaml /out/plugins-builtin/SeedCleaner/ \
     && mkdir -p /out/plugins-builtin/SeedCleaner/ui && cp -R plugins/seedcleaner/ui/dist /out/plugins-builtin/SeedCleaner/ui/ \
-    && printf '%s\n' "${VERSION}-${BUILD_SHA}" > /out/plugins-builtin/SeedCleaner/.builtin-rev
+    && printf '%s\n' "${VERSION}-${BUILD_SHA}" > /out/plugins-builtin/SeedCleaner/.builtin-rev \
+    && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/plugins-builtin/DoubanRankPlus/doubanrankplus ./plugins/doubanrankplus \
+    && cp plugins/doubanrankplus/manifest.yaml plugins/doubanrankplus/icon.png /out/plugins-builtin/DoubanRankPlus/ \
+    && mkdir -p /out/plugins-builtin/DoubanRankPlus/ui && cp -R plugins/doubanrankplus/ui/dist /out/plugins-builtin/DoubanRankPlus/ui/ \
+    && printf '%s\n' "${VERSION}-${BUILD_SHA}" > /out/plugins-builtin/DoubanRankPlus/.builtin-rev
 
 # ==================== Stage 3: Unraid 兼容精简运行镜像 ====================
 FROM alpine:3.21

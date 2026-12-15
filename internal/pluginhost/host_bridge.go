@@ -1029,6 +1029,62 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 		writeBridgeJSON(w, http.StatusOK, res)
 	}))
 
+	mux.HandleFunc("/host/v1/media/exists", withAuth(pluginsdk.PermMediaServerRead, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
+		if r.Method != http.MethodPost {
+			writeBridgeJSON(w, http.StatusMethodNotAllowed, pluginsdk.APIResponse{Success: false, Message: "method not allowed"})
+			return
+		}
+		if m.caps.MediaPresence == nil {
+			writeBridgeJSON(w, http.StatusOK, pluginsdk.MediaExistsResponse{SeasonEpisodes: map[int][]int{}})
+			return
+		}
+		var req pluginsdk.MediaExistsRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+			return
+		}
+		res, err := m.caps.MediaPresence.CheckMediaExists(r.Context(), req)
+		if err != nil {
+			writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+			return
+		}
+		if res == nil {
+			res = &pluginsdk.MediaExistsResponse{SeasonEpisodes: map[int][]int{}}
+		}
+		writeBridgeJSON(w, http.StatusOK, res)
+	}))
+
+	mux.HandleFunc("/host/v1/metadata/tmdb/match", withAuth(pluginsdk.PermMetadataRead, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
+		if r.Method != http.MethodPost {
+			writeBridgeJSON(w, http.StatusMethodNotAllowed, pluginsdk.APIResponse{Success: false, Message: "method not allowed"})
+			return
+		}
+		matcher, ok := m.caps.Metadata.(TMDBMatchGateway)
+		if !ok || matcher == nil {
+			writeBridgeJSON(w, http.StatusServiceUnavailable, pluginsdk.APIResponse{Success: false, Message: "TMDB 匹配网关未配置"})
+			return
+		}
+		var req pluginsdk.TMDBMatchRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+			return
+		}
+		if strings.TrimSpace(req.Name) == "" {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "匹配名称不能为空"})
+			return
+		}
+		res, err := matcher.MatchTMDB(r.Context(), req)
+		if err != nil {
+			writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+			return
+		}
+		if res == nil {
+			writeBridgeJSON(w, http.StatusNotFound, pluginsdk.APIResponse{Success: false, Message: "未匹配到 TMDB 条目"})
+			return
+		}
+		writeBridgeJSON(w, http.StatusOK, res)
+	}))
+
 	mux.HandleFunc("/host/v1/metadata/tmdb/", withAuth(pluginsdk.PermMetadataRead, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
 		if m.caps.Metadata == nil {
 			writeBridgeJSON(w, http.StatusServiceUnavailable, pluginsdk.APIResponse{Success: false, Message: "元数据网关未配置"})
@@ -1054,6 +1110,48 @@ func (m *Manager) buildHostBridgeHandler() http.Handler {
 		res, err := m.caps.Metadata.GetTMDB(r.Context(), mediaType, tmdbID, lang)
 		if err != nil {
 			writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+			return
+		}
+		writeBridgeJSON(w, http.StatusOK, res)
+	}))
+
+	mux.HandleFunc("/host/v1/metadata/douban/", withAuth(pluginsdk.PermMetadataRead, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
+		dg, ok := m.caps.Metadata.(DoubanMetadataGateway)
+		if !ok || dg == nil {
+			writeBridgeJSON(w, http.StatusServiceUnavailable, pluginsdk.APIResponse{Success: false, Message: "豆瓣元数据网关未配置"})
+			return
+		}
+		doubanID := strings.Trim(strings.TrimPrefix(r.URL.Path, "/host/v1/metadata/douban/"), "/")
+		if doubanID == "" {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: "缺少 douban_id"})
+			return
+		}
+		res, err := dg.GetDouban(r.Context(), doubanID, strings.TrimSpace(r.URL.Query().Get("type")))
+		if err != nil {
+			writeBridgeJSON(w, http.StatusInternalServerError, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+			return
+		}
+		writeBridgeJSON(w, http.StatusOK, res)
+	}))
+
+	mux.HandleFunc("/host/v1/metadata/rss-fetch", withAuth(pluginsdk.PermMetadataRead, func(w http.ResponseWriter, r *http.Request, _ *managedPlugin) {
+		if r.Method != http.MethodPost {
+			writeBridgeJSON(w, http.StatusMethodNotAllowed, pluginsdk.APIResponse{Success: false, Message: "method not allowed"})
+			return
+		}
+		fg, ok := m.caps.Metadata.(RSSFetchGateway)
+		if !ok || fg == nil {
+			writeBridgeJSON(w, http.StatusServiceUnavailable, pluginsdk.APIResponse{Success: false, Message: "RSS 抓取网关未配置"})
+			return
+		}
+		var req pluginsdk.RSSFetchRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+			writeBridgeJSON(w, http.StatusBadRequest, pluginsdk.APIResponse{Success: false, Message: err.Error()})
+			return
+		}
+		res, err := fg.FetchRSS(r.Context(), req)
+		if err != nil {
+			writeBridgeJSON(w, http.StatusBadGateway, pluginsdk.APIResponse{Success: false, Message: err.Error()})
 			return
 		}
 		writeBridgeJSON(w, http.StatusOK, res)
